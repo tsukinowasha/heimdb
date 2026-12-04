@@ -322,6 +322,7 @@ Commit IDs cited in the documents for stages up to 129 (such as `65d845f`) are f
 | 131 | Reads no longer wait for a backup's write lock, and `-backup-dir` can be inside `-data` (for Docker, a backup on the same volume hard-links the files) |
 | 132 | `heimdb_branch_sync` does not sync comments and users, and `heimdb_merge_include` is refused while branches exist |
 | 133 | Multisite subsite tables follow the main site's merge and sync rules, each subsite as its own scope |
+| 134 | Multisite network tables: domains kept per side, network options matched by key, subsites created or deleted on a branch not merged |
 
 In stages 2 and 3, without indexes, every lookup is a full scan; this is acceptable at test data sizes. Character-set failures in the wpdb group get lower priority; only the dropped-connection problem is fixed, by returning an error for unsupported character sets.
 
@@ -343,7 +344,8 @@ This database sets itself apart by solving the following problems that generic b
 | `wp_term_taxonomy` | Three-way per column. `count` is not compared and is recounted after the merge |
 | `wp_terms`, `wp_termmeta`, `wp_term_relationships`, `wp_links`, plugin tables | Three-way per column |
 | `wp_comments`, `wp_commentmeta`, `wp_users`, `wp_usermeta` | Changes on the branch side are not applied (production's changes are always kept). They are not synced from the parent into a branch either (stage 132); to get them, recreate the branch |
-| Multisite subsite tables (`wp_2_posts` and so on) | The same rules as the main site's table of the same name, each subsite on its own (stage 133). Network tables (`wp_blogs`, `wp_site`, `wp_sitemeta` and others) are handled in stage 134 |
+| Multisite subsite tables (`wp_2_posts` and so on) | The same rules as the main site's table of the same name, each subsite on its own (stage 133) |
+| Multisite network tables | `wp_blogs`: `domain`, `public`, `last_updated` kept per side; rows added or deleted on the branch not applied (subsites are created and deleted on production). `wp_sitemeta`: matched by `site_id` and `meta_key`; `siteurl`, counts, versions, transients and locks not applied. `wp_blogmeta`: `db_version` not applied. `wp_site`, `wp_signups`, `wp_registration_log`: not applied or synced. A subsite's tables new to the parent are not created when the parent does not have the site (stage 134) |
 
 Reported as warnings: both sides separately added the same meta key to the same post; comments remain in production on a post deleted in staging.
 
