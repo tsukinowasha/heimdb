@@ -177,6 +177,12 @@ func TestWatch(t *testing.T) {
 	expect("site admins",
 		`network option site_admins (super admins): (none) -> "admin"`,
 		`network option site_admins (super admins): "admin" -> "admin, backdoor"`)
+	exec("INSERT INTO wp_sitemeta (site_id, meta_key, meta_value) VALUES (1, 'admin_email', 'a@example.com'), (1, 'admin_user_id', '1')",
+		"UPDATE wp_sitemeta SET meta_value = 'attacker@example.net' WHERE meta_key = 'admin_email'")
+	expect("network admin",
+		`network option admin_email: (none) -> "a@example.com"`,
+		`network option admin_user_id: (none) -> "1"`,
+		`network option admin_email: "a@example.com" -> "attacker@example.net"`)
 
 	// 接頭辞が違っても、マルチサイトのサイトのテーブルでも見張る。名前だけ似た別のテーブルは見張らない。
 	exec("CREATE TABLE shop_2_options LIKE wp_options",
@@ -187,7 +193,7 @@ func TestWatch(t *testing.T) {
 
 	// heimdb_status に件数と最後の 1 件。
 	s := statusMap(t, c)
-	if s["watch_changes"] != "25" || !strings.HasSuffix(s["watch_last_change"], `option home: (none) -> "http://shop"`) || s["watch_last_change_at"] == "NULL" {
+	if s["watch_changes"] != "28" || !strings.HasSuffix(s["watch_last_change"], `option home: (none) -> "http://shop"`) || s["watch_last_change_at"] == "NULL" {
 		t.Errorf("status: %q %q %q", s["watch_changes"], s["watch_last_change"], s["watch_last_change_at"])
 	}
 

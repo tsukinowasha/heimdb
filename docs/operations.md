@@ -84,6 +84,16 @@ docker compose run --rm cli wp db query "CALL heimdb_branch_merge('staging')"
 - Files (languages, plugins, themes, uploads) live outside the DB, so staging uses a separate volume from production (updating a plugin on staging does not change production's files). The first time staging starts, `staging-files` copies production's files into that volume. Like the DB branch, the files start from a copy taken at the time of branching (without the copy, staging would be in English, and opening the admin screen would deactivate the plugins whose files are missing and switch the theme to the default one, and that would be merged into production).
 - **Files are not merged**. Before merging, install on production the same plugins, themes and languages you installed or updated on staging (`wp plugin install` and so on). Anything installed on production after staging was created does not appear on staging (recreate staging).
 
+#### Staging a multisite
+
+On a multisite network, `WP_HOME` and `WP_SITEURL` have no effect (WordPress removes them on multisite and finds the site by the domain in `wp_blogs`). To run staging on another domain:
+
+- In staging's `wp-config.php`, define both `DOMAIN_CURRENT_SITE` (the staging domain) and `PATH_CURRENT_SITE`. The path must be the same as production's; only the domain may differ (paths in `wp_blogs` are merged). Keep `SUBDOMAIN_INSTALL`, `SITE_ID_CURRENT_SITE` and `BLOG_ID_CURRENT_SITE` as on production.
+- On the branch, rewrite the domain in `wp_blogs.domain`, `wp_site.domain`, `wp_sitemeta` `siteurl`, and the `siteurl` and `home` options of every site (`wp_options`, `wp_2_options` and so on). None of these is merged into production (see "Multisite" in [`procedures.md`](procedures.md)).
+- Create and delete subsites on production, then sync the branch. After a sync brings a new subsite, rewrite its `domain`, `siteurl` and `home` on the branch.
+- On a subdomain install, renaming a subsite's domain on the branch is not merged; rename it on production.
+- Do not share the uploads directory with production: deleting a subsite deletes its uploads directory. Uploaded files and `ms-files` (networks created before WordPress 3.5) are not handled.
+
 To recreate staging (start again from production's current DB and files; the user `staging` keeps working):
 
 ```sh
@@ -187,6 +197,7 @@ level=warning msg="HeimDB: watch: wordpress@172.18.0.4 on wordpress: administrat
 | Email address changes | The addresses before and after |
 | A user given the administrator role (`<prefix>capabilities`) | User ID |
 | Multisite super admins (`site_admins`) | The lists before and after |
+| The network options `admin_email` and `admin_user_id` on multisite | The values before and after |
 | Network-wide plugin activation on multisite (`active_sitewide_plugins`) | Plugins activated and plugins deactivated |
 
 - `wordpress@172.18.0.4` at the start is the user who made the change; after `on` is the database (`wordpress@staging` for a branch). Changes that came in through a merge get `(merge of branch staging)`.

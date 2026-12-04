@@ -431,9 +431,27 @@ On a multisite network (the parent has the network table `<prefix>blogs`, such a
 
 Users are global, so `wp_2_users` or other tables of a subsite prefix that are not in the list above are ordinary tables (a subsite's plugin tables such as `wp_2_yoast_indexable` too). Subsite tables are not core tables, so a pattern can exclude them; a subsite table already excluded stays excluded.
 
-Not handled yet: the network tables (`<prefix>blogs`, `<prefix>site`, `<prefix>sitemeta`, `<prefix>blogmeta`, `<prefix>signups`, `<prefix>registration_log`) are merged and synced as ordinary tables. `WP_HOME` and `WP_SITEURL` do not change a multisite's URL (WordPress finds the site by the domain in `wp_blogs`), so **do not run a multisite branch on another domain by rewriting the domain on the branch**: a merge would write the branch's domain into production's `wp_blogs` and `wp_site`, and production would stop answering ("Database Error"). A subsite created on a branch is merged with the branch's domain, and a subsite created on production and synced to a branch keeps production's domain and has no users. If this happened, undo the merge with its `undo` row.
+The network tables follow their own rules (since 0.3.3):
 
-Resolutions recorded on 0.3.2 or earlier for subsite options were keyed `option_id=...`; rows are now keyed `option_name=...`, so such a conflict comes back and needs resolving again. Restore does not apply these rules yet: the default restore without tables restores subsite comments, and counts are recounted only in the main site.
+| Table | Rule |
+| --- | --- |
+| `<prefix>blogs` | `domain`, `public` and `last_updated` are kept as each side has them (not compared, not merged, not synced), so a branch can run on its own domain and discourage search engines. `path`, `archived`, `deleted`, `spam` and `mature` are merged. A row added or deleted on the branch is not merged (see below) |
+| `<prefix>site` | Not merged or synced (it holds only the network's domain and path) |
+| `<prefix>sitemeta` | Matched by `site_id` and `meta_key`. Not merged or synced: the options not merged for a site (`siteurl`, transients, locks and so on), and `blog_count`, `user_count`, `main_site`, `wpmu_upgrade_site`, `subdomain_install`, `ms_files_rewriting`, `can_compress_scripts`, `auto_core_update_failed`. A key that more than one row has on one side is not merged (`more than one row has this key on one side`). Other keys, including `site_admins`, `admin_email` and `active_sitewide_plugins`, are merged; the watch log records changes to them. If the merged `site_admins` names a login that production's users table does not have, the diff warns |
+| `<prefix>blogmeta` | Matched by the primary key. `db_version` and `db_last_updated` are not merged or synced |
+| `<prefix>signups`, `<prefix>registration_log` | Not merged or synced, like comments |
+
+Create and delete subsites on production, not on a branch:
+
+- A subsite created on a branch is not merged: its `<prefix>blogs` row (`subsite created on the branch: create subsites on production, then sync`), its tables (status `subsite not merged`), the tables of plugins with its prefix, and its rows in `<prefix>blogmeta`. They stay on the branch.
+- A subsite deleted on a branch is not deleted on production (`subsite deleted on the branch: delete subsites on production`). A sync does not copy its tables back to the branch (status `subsite not synced`); it comes back on the branch only by recreating the branch.
+- A subsite created on production is copied to the branch by a sync with production's domain and URLs, and the sync warns. Rewrite its `domain` in `<prefix>blogs` and its `siteurl` and `home` options on the branch before using it there. Its users' roles (in `<prefix>usermeta`) are not synced, so on the branch only super admins can work on it until the branch is recreated.
+- A subsite deleted on production is removed from the branch's `<prefix>blogs` by a sync; its tables stay on the branch and are not created on production again (`subsite is not on the parent`).
+- Enable the network on production. A network enabled on a branch of a single site is merged as ordinary new tables.
+
+To run a multisite branch on another domain, see "Staging a multisite" in [`operations.md`](operations.md).
+
+Resolutions recorded on 0.3.2 or earlier for subsite options were keyed `option_id=...` and those for network options `meta_id=...`; rows are now keyed `option_name=...` and `site_id=...,meta_key=...`, so such a conflict comes back and needs resolving again. Restore does not apply these rules yet: the default restore without tables restores subsite comments, and counts are recounted only in the main site.
 
 ### Reasons a merge is refused
 

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -313,6 +314,98 @@ type differ struct {
 	// weigh は、マージで書き直す親の行数を数える（差分の要約。マージは親のロックを持っているので数えず、書き直した
 	// ときの行数を使う）。
 	weigh bool
+	// sites holds the site IDs of a multisite network's <prefix>blogs (readSites; nil until read). parentLogins holds
+	// the parent's user logins (loginOnParent; nil until read).
+	sites        *siteIDs
+	parentLogins map[string]bool
+}
+
+// siteIDs are the site IDs (blog_id of <prefix>blogs) on the parent and the branch now, and those the branch added or
+// deleted since its base (stage 134). added and deleted only choose the reason given: after a merge the base already
+// has a site the branch created, so the rules themselves use parent and branch.
+type siteIDs struct {
+	parent, branch, added, deleted map[string]bool
+}
+
+// Reasons for not merging a subsite's rows and tables (stage 134).
+const (
+	reasonSiteAdded       = "subsite created on the branch: create subsites on production, then sync"
+	reasonSiteDeleted     = "subsite deleted on the branch: delete subsites on production"
+	reasonSiteNotOnParent = "subsite is not on the parent"
+	statusSiteNotMerged   = "subsite not merged"
+)
+
+// readSites reads the site IDs of the network (only with policy.Network).
+func (d *differ) readSites() (*siteIDs, error) {
+	if d.sites != nil {
+		return d.sites, nil
+	}
+	read := d.siteIDsAt
+	parent, err := read(d.parent.ID, d.snap)
+	if err != nil {
+		return nil, err
+	}
+	now, err := read(d.branch.ID, d.snap)
+	if err != nil {
+		return nil, err
+	}
+	bb := d.branchBaseSide()
+	base, err := read(bb.branch, bb.ts)
+	if err != nil {
+		return nil, err
+	}
+	s := &siteIDs{parent: parent, branch: now, added: map[string]bool{}, deleted: map[string]bool{}}
+	for id := range now {
+		if !base[id] {
+			s.added[id] = true
+		}
+	}
+	for id := range base {
+		if !now[id] {
+			s.deleted[id] = true
+		}
+	}
+	d.sites = s
+	return s, nil
+}
+
+// siteIDsAt returns the site IDs in <prefix>blogs of the branch at ts.
+func (d *differ) siteIDsAt(branch, ts uint64) (map[string]bool, error) {
+	def, ok, err := d.st.GetTable(branch, d.policy.Prefix+"blogs", ts)
+	if err != nil || !ok {
+		return map[string]bool{}, err
+	}
+	out := map[string]bool{}
+	err = d.scanRows(branch, def, ts, func(_ []byte, row sql.Row) error {
+		out[fmt.Sprint(toMergeRow(def, row)["blog_id"])] = true
+		return nil
+	})
+	return out, err
+}
+
+// siteSkip returns why a branch table that the parent does not have is not merged, or "": it has the prefix of a
+// subsite the parent does not have (created on the branch, or deleted on the parent and left on the branch by a sync).
+// Besides the site's blog tables, that covers a plugin's wp_N_foo when the branch has the site in <prefix>blogs or
+// its wp_N_options table; a main-site table such as wp_2023_log is not affected.
+func (d *differ) siteSkip(table string) (string, error) {
+	id, blogTable := d.policy.BlogID(table)
+	if id == "" {
+		return "", nil
+	}
+	sites, err := d.readSites()
+	if err != nil || sites.parent[id] {
+		return "", err
+	}
+	if !blogTable && !sites.branch[id] {
+		_, ok, err := d.st.GetTable(d.branch.ID, d.policy.Prefix+id+"_options", d.snap)
+		if err != nil || !ok {
+			return "", err
+		}
+	}
+	if sites.added[id] || sites.branch[id] {
+		return reasonSiteAdded, nil
+	}
+	return reasonSiteNotOnParent, nil
 }
 
 func (p *Provider) newDiffer(branchName string) (*differ, error) {
@@ -573,10 +666,21 @@ func (d *differ) diffTable(name string) (*tableDiff, error) {
 		return t, nil
 	case nowB == nil:
 		return t, nil // 親だけで作ったテーブル
-	case nowP == nil && baseB != nil:
-		t.Status, t.Detail = statusDroppedOnParent, "the branch's changes to this table are not merged"
-		return t, nil
 	case nowP == nil:
+		// A table of a subsite the parent does not have is not merged, whether it is new or was dropped on the parent
+		// (stage 134; without a network siteSkip gives "").
+		reason, err := d.siteSkip(t.Name)
+		if err != nil {
+			return nil, err
+		}
+		switch {
+		case reason != "":
+			t.Status, t.Detail = statusSiteNotMerged, reason
+			return t, nil
+		case baseB != nil:
+			t.Status, t.Detail = statusDroppedOnParent, "the branch's changes to this table are not merged"
+			return t, nil
+		}
 		t.Status = statusNewTable
 	default:
 		// 主キーの列（名前かキーの形）が違えば、テーブル単位の競合（親の側にしか解決できない）。キーの形は型で変わる
@@ -627,7 +731,7 @@ func (d *differ) diffTable(name string) (*tableDiff, error) {
 	}
 
 	if idCols := d.policy.IdentityColumns(name); idCols != nil {
-		err = d.diffByColumn(t, idCols[0], cols, baseB, nowB, baseP, nowP)
+		err = d.diffByColumn(t, idCols, cols, baseB, nowB, baseP, nowP)
 	} else {
 		err = d.diffByPK(t, cols, baseB, nowB, baseP, nowP)
 	}
@@ -1039,6 +1143,30 @@ func (d *differ) applyPolicy(t *tableDiff, kind merge.Kind, scope string, r *row
 	switch kind {
 	case merge.KindParentOnly:
 		skip("branch changes to this table are not merged")
+	case merge.KindBlogs:
+		// Subsites are created and deleted on production, then synced (stage 134).
+		switch dec.Branch {
+		case merge.Insert:
+			skip(reasonSiteAdded)
+		case merge.Delete:
+			skip(reasonSiteDeleted)
+		}
+	case merge.KindBlogmeta:
+		sites, err := d.readSites()
+		if err != nil {
+			return err
+		}
+		id := fmt.Sprint(cur["blog_id"])
+		switch key, _ := cur["meta_key"].(string); {
+		case sites.added[id]:
+			skip(reasonSiteAdded)
+		case sites.deleted[id]:
+			skip(reasonSiteDeleted)
+		case !sites.parent[id]:
+			skip(reasonSiteNotOnParent)
+		case d.policy.SkipBlogmeta(key):
+			skip("database version of the site")
+		}
 	case merge.KindPosts:
 		if ok, reason := d.policy.SkipPost(cur); ok {
 			skip(reason)
@@ -1300,10 +1428,22 @@ func (d *differ) warnOrphanComments(t *tableDiff, scope string) error {
 	return nil
 }
 
-// diffByColumn は、列 idCol の値で行を対応づけて比べる（wp_options の option_name）。行数が少ないテーブルに使うので、
-// 4 つの時点の全行を読む。
-func (d *differ) diffByColumn(t *tableDiff, idCol string, cols []string, baseB, nowB, baseP, nowP *schema.Table) error {
+// identityKey is the key of a row matched by the columns idCols (option_name=siteurl; site_id=1,meta_key=site_admins).
+// It is also the row's ID in diffs and resolutions.
+func identityKey(idCols []string, r merge.Row) string {
+	parts := make([]string, len(idCols))
+	for i, c := range idCols {
+		parts[i] = c + "=" + fmt.Sprint(r[c])
+	}
+	return strings.Join(parts, ",")
+}
+
+// diffByColumn matches rows by the values of the columns idCols (option_name of wp_options; site_id and meta_key of
+// wp_sitemeta) and compares them. The tables are small, so it reads every row at the four points. A key that more than
+// one row has on any side (wp_sitemeta has no unique key) is not merged.
+func (d *differ) diffByColumn(t *tableDiff, idCols []string, cols []string, baseB, nowB, baseP, nowP *schema.Table) error {
 	var raw [4]map[string]sql.Row
+	dups := map[string]bool{}
 	for i, s := range []struct {
 		branch uint64
 		def    *schema.Table
@@ -1311,7 +1451,11 @@ func (d *differ) diffByColumn(t *tableDiff, idCol string, cols []string, baseB, 
 	}{{d.branchBaseSide().branch, baseB, d.branchBaseSide().ts}, {d.branch.ID, nowB, d.snap}, {d.parentBaseSide().branch, baseP, d.parentBaseSide().ts}, {d.parent.ID, nowP, d.snap}} {
 		raw[i] = map[string]sql.Row{}
 		err := d.scanRows(s.branch, s.def, s.ts, func(_ []byte, row sql.Row) error {
-			raw[i][fmt.Sprint(toMergeRow(s.def, row)[idCol])] = row
+			k := identityKey(idCols, toMergeRow(s.def, row))
+			if _, ok := raw[i][k]; ok {
+				dups[k] = true
+			}
+			raw[i][k] = row
 			return nil
 		})
 		if err != nil {
@@ -1350,20 +1494,83 @@ func (d *differ) diffByColumn(t *tableDiff, idCol string, cols []string, baseB, 
 		if dec.Branch == merge.None {
 			continue
 		}
-		// A table new on the branch (a subsite created on the branch) is copied whole, as before stage 133: without
-		// siteurl, db_version and the like the parent's new site would not work, and later merges would be refused.
-		if skip, reason := d.policy.SkipOption(k); skip && dec.Action != merge.NoOp && nowP != nil {
-			dec.Action, dec.Kind, dec.Columns, dec.Reason = merge.Skip, merge.None, nil, reason
+		cur := m[1]
+		if cur == nil {
+			cur = m[0]
+		}
+		skipped := func(reason string) {
+			dec.Action, dec.Kind, dec.Columns, dec.Clean, dec.Reason = merge.Skip, merge.None, nil, nil, reason
+		}
+		// A table new on the branch is copied whole, as before stage 133 (since stage 134 only a main options table can be:
+		// a subsite's tables new to the parent are not merged).
+		if skip, reason := d.policy.SkipIdentified(t.Name, cur); skip && dec.Action != merge.NoOp && nowP != nil {
+			skipped(reason)
+		}
+		if dups[k] && dec.Action != merge.NoOp {
+			skipped("more than one row has this key on one side; not merged")
 		}
 		if dec.Action != merge.NoOp {
-			r := rowDiff{ID: idCol + "=" + k, Decision: dec, BranchRow: raw[1][k], ParentRow: raw[3][k]}
+			r := rowDiff{ID: k, Decision: dec, BranchRow: raw[1][k], ParentRow: raw[3][k]}
 			r.Hash = decisionHash(dec, cmp, m[1], m[3])
 			r.conflictValues = conflictValues(d.conversionContext(), dec, cmp, m, vt)
 			d.resolve(t, &r)
+			if d.policy.Kind(t.Name) == merge.KindSitemeta && r.Resolution != "parent" {
+				if err := d.warnSiteAdmins(t, k, dec, cur); err != nil {
+					return err
+				}
+			}
 			t.Rows = append(t.Rows, r)
 		}
 	}
 	return nil
+}
+
+// serializedString matches the strings of a PHP serialized array (the logins in site_admins).
+var serializedString = regexp.MustCompile(`s:[0-9]+:"([^"]*)";`)
+
+// warnSiteAdmins warns when the branch's site_admins (super admins, by login) names a login the parent's users table
+// does not have: users are not merged, and whoever registers that login on the parent becomes a super admin.
+func (d *differ) warnSiteAdmins(t *tableDiff, id string, dec merge.Decision, branchRow merge.Row) error {
+	if fmt.Sprint(branchRow["meta_key"]) != "site_admins" || dec.Branch == merge.Delete || dec.Action == merge.Skip {
+		return nil
+	}
+	value, _ := branchRow["meta_value"].(string)
+	var missing []string
+	for _, m := range serializedString.FindAllStringSubmatch(value, -1) {
+		ok, err := d.loginOnParent(m[1])
+		if err != nil {
+			return err
+		}
+		if !ok {
+			missing = append(missing, m[1])
+		}
+	}
+	if len(missing) > 0 {
+		t.Warnings = append(t.Warnings, rowWarning{ID: id, Detail: fmt.Sprintf("names logins the parent does not have (%s); create these users on the parent or remove them from the network's super admins",
+			strings.Join(missing, ", "))})
+	}
+	return nil
+}
+
+// loginOnParent reports whether the parent's users table has the login.
+func (d *differ) loginOnParent(login string) (bool, error) {
+	if d.parentLogins == nil {
+		d.parentLogins = map[string]bool{}
+		def, ok, err := d.st.GetTable(d.parent.ID, d.policy.Prefix+"users", d.snap)
+		if err != nil {
+			return false, err
+		}
+		if ok {
+			err := d.scanRows(d.parent.ID, def, d.snap, func(_ []byte, row sql.Row) error {
+				d.parentLogins[fmt.Sprint(toMergeRow(def, row)["user_login"])] = true
+				return nil
+			})
+			if err != nil {
+				return false, err
+			}
+		}
+	}
+	return d.parentLogins[login], nil
 }
 
 // changedPKs は、ブランチ branch のテーブル（今の定義 now、基準の定義 base）で、基準の時刻 after より後に書かれた行の主キーを返す。
