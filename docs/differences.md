@@ -6,6 +6,8 @@ This file lists the differences between HeimDB and real MySQL 8.0. It covers, in
 
 We compared the full wordpress-develop PHPUnit suite (26,475 tests) against real MySQL 8.0. 35 tests pass on real MySQL and fail on HeimDB. They break down as: 32 for tables in character sets other than utf8mb4, 1 for spatial indexes, 1 for stored procedures, and 1 for the order of REST API posts with the same date (MySQL has no fixed rule for it either). All of them are intended differences. There were 0 dropped connections and 0 panics. The procedure is in "Validation method" in [`plan.md`](plan.md).
 
+With the multisite configuration (`-c tests/phpunit/multisite.xml`, 27,319 tests; stage 135), the same 35 tests pass on real MySQL and fail on HeimDB, and nothing else. The one multisite-only difference found (the order of sites with the same domain in `WP_Site_Query`, from a prefix index read for ORDER BY) was fixed in stage 135.
+
 A test suite ([`compat/`](../compat/README.md), 82 records) checks small differences from MySQL (warnings, error texts, the text form of doubles, collations) through the WordPress connection (wpdb). 4 of them differ from real MySQL 8.0, and [`compat/known-differences.txt`](../compat/known-differences.txt) gives the reason for each.
 
 Which plugins work is in [`plugins.md`](plugins.md) (157 plugins, including the top 100 most popular on wordpress.org. None fail; in WooCommerce only the full-text search of orders does not work).
@@ -693,6 +695,14 @@ This section collects, by topic, the differences between HeimDB and real MySQL 8
   - Note: in the review of stage 119, JSON arguments of SIGN, POW, SQRT, and others were made to be read by value and give warning 3156 (the number and order are the same as MySQL). HeimDB does not keep row numbers
 
 ## Other
+
+- **Ties among rows read through a prefix index can come in a different order** (stage 135. WordPress: no difference found in core's statements)
+  - MySQL: an index with prefix parts (`KEY domain (domain(50), path(5))`) orders entries by the prefixes and then the primary key. HeimDB: its index holds the full values, so entries are ordered by the full values and then the primary key
+  - Repro: on `wp_blogs` with paths `/foo/bar/` (ID 3) and `/foo/` (ID 4) under one domain, `SELECT blog_id FROM wp_blogs WHERE domain = 'wordpress.org' ORDER BY domain` returns 3, 4 on MySQL (the two paths share their first 5 characters) and 4, 3 on HeimDB
+  - Note: only when the sorted key ties and the indexed prefixes tie too. Stage 135 stopped HeimDB from reading such an index for ORDER BY, as MySQL does; rows a lookup returns before the sort keep this order
+- **A prefix as long as the column is kept as a prefix** (stage 135. WordPress: no; core has no such index)
+  - MySQL: `KEY k (c(20))` on `varchar(20)` becomes a full key (`SHOW CREATE TABLE` gives `` KEY `k` (`c`) ``) and can give ORDER BY its order. HeimDB: keeps `` `c`(20) ``, and sorts instead
+  - Note: results are the same apart from the order of ties. Normalizing it changes stored index definitions, so it is left for a later stage
 
 - **Rows of `wp_sitemeta` read by `meta_key IN (...) AND site_id = 1` come in a different order** (stage 133. WordPress: yes, multisite only)
   - MySQL: `meta_id` order (`EXPLAIN`: `ref` on the `site_id` index). HeimDB: `meta_key` order (lookups on the `meta_key` index)

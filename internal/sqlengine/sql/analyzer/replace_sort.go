@@ -1,4 +1,5 @@
 // Modified by Tsukinowa Inc.: 主キーの MAX/MIN を LIMIT 1 に置き換えるとき GroupBy を残す（上流の #4014、#4021。docs/engine.md）
+// Modified by Tsukinowa Inc.: do not replace a sort with an index whose sorted columns are prefix parts, as MySQL (docs/engine.md)
 
 package analyzer
 
@@ -42,7 +43,7 @@ func replaceIdxSortHelper(ctx *sql.Context, scope *plan.Scope, node sql.Node, so
 
 		sfExprs := normalizeExpressions(tableAliases, sortNode.SortFields.ToExpressions()...)
 		sfAliases := aliasedExpressionsInNode(sortNode)
-		if !isSortFieldsValidPrefix(sfExprs, sfAliases, lookup.Index.Expressions()) {
+		if !isSortFieldsValidPrefix(sfExprs, sfAliases, lookup.Index.Expressions()) || sortsOnPrefixPart(lookup.Index, len(sfExprs)) {
 			return n, transform.SameTree, nil
 		}
 
@@ -113,7 +114,7 @@ func replaceIdxSortHelper(ctx *sql.Context, scope *plan.Scope, node sql.Node, so
 				// TODO: It's possible that we may be able to use vector indexes for point lookups, but not range lookups
 				continue
 			}
-			if isSortFieldsValidPrefix(sfExprs, sfAliases, idxCandidate.Expressions()) {
+			if isSortFieldsValidPrefix(sfExprs, sfAliases, idxCandidate.Expressions()) && !sortsOnPrefixPart(idxCandidate, len(sfExprs)) {
 				idx = idxCandidate
 				break
 			}
@@ -308,6 +309,19 @@ func isSortFieldsValidPrefix(sfExprs []sql.Expression, sfAliases map[string]stri
 		}
 	}
 	return true
+}
+
+// sortsOnPrefixPart reports whether any of the first n columns of idx is indexed by a prefix (KEY domain(domain(50))).
+// MySQL never reads such an index for ORDER BY and sorts instead, so ties come in the order the rows were read (the
+// primary key order of a full scan) rather than in index order (wp_blogs ORDER BY domain in WP_Site_Query, stage 135).
+func sortsOnPrefixPart(idx sql.Index, n int) bool {
+	lengths := idx.PrefixLengths()
+	for i := 0; i < n && i < len(lengths); i++ {
+		if lengths[i] > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // isValidSortFieldOrder checks if all the sortFields are in the same order

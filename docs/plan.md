@@ -323,6 +323,7 @@ Commit IDs cited in the documents for stages up to 129 (such as `65d845f`) are f
 | 132 | `heimdb_branch_sync` does not sync comments and users, and `heimdb_merge_include` is refused while branches exist |
 | 133 | Multisite subsite tables follow the main site's merge and sync rules, each subsite as its own scope |
 | 134 | Multisite network tables: domains kept per side, network options matched by key, subsites created or deleted on a branch not merged |
+| 135 | WordPress PHPUnit with the multisite configuration; ORDER BY does not read a prefix index |
 
 In stages 2 and 3, without indexes, every lookup is a full scan; this is acceptable at test data sizes. Character-set failures in the wpdb group get lower priority; only the dropped-connection problem is fixed, by returning an error for unsupported character sets.
 
@@ -390,9 +391,17 @@ wpphp vendor/bin/phpunit --group option --log-junit fake-option.xml
 grep -c '<testcase ' fake-option.xml
 ```
 
-- Groups in order: option, meta, query, wpdb. The full suite is about 29,370 tests.
+- Groups in order: option, meta, query, wpdb. The full suite has 26,475 tests (PHPUnit's `Tests:` count).
+- Run HeimDB for the suite on its own port (3316, say) with a fresh data directory, not on 3306, and check its PID and port after starting it.
 - The test suite drops every table in the database at startup. Do not point it at a database with important data.
 - For a test that passes alone and fails in its group, suspect transactions or state carried over between tests.
+
+Multisite (stage 135): add `-c tests/phpunit/multisite.xml` (27,319 tests). The output must show `Installing network...` and `Running as multisite...`. Its class fixtures create and drop real subsite tables (`wptests_2_posts` and so on), so an aborted run leaves them behind: before each run, check that `SELECT table_name FROM information_schema.tables WHERE table_schema = 'wordpress' AND table_name REGEXP '^wptests_[0-9]+_'` is empty on real MySQL, and drop only those tables. Take the baseline twice; a test counts as passing on real MySQL if it passes in either run. Run the multisite suite too in stages that touch multisite, and before releases that change the engine.
+
+```bash
+wpphp env WP_TESTS_DB_HOST=host.docker.internal:3307 WP_TESTS_DB_PASSWORD=root \
+  vendor/bin/phpunit -c tests/phpunit/multisite.xml --log-junit real-ms-1.xml
+```
 
 ### Validation tools
 
