@@ -126,6 +126,9 @@ type syncer struct {
 	notCopied map[merge.Kind]map[string]bool
 	// conflicts は、解決していない競合（mode が空のとき）。
 	conflicts []string
+	// sites holds the site IDs of <prefix>blogs on the branch now, the parent now and the parent at the start of the
+	// window (siteChange; nil until read).
+	sites []map[string]bool
 }
 
 // syncTable は 1 つの表の取り込みの件数。
@@ -186,6 +189,24 @@ func (s *syncer) run(dryRun bool) (sql.RowIter, error) {
 			continue
 		}
 		pl := plan{t: t, pNow: pNow, cNow: cNow, baseDef: baseDef}
+		newOnParent := pNow != nil && cNow == nil && baseDef == nil
+		droppedOnParent := pNow == nil && cNow != nil && baseDef != nil
+		if newOnParent || droppedOnParent {
+			// A table of a subsite that only one side has: not copied if the branch deleted the subsite, and not listed if
+			// the branch created it (stage 134).
+			deleted, added, err := s.siteChange(name)
+			if err != nil {
+				return nil, err
+			}
+			if added {
+				continue
+			}
+			if deleted {
+				t.status, t.detail = "subsite not synced", "subsite deleted on the branch; recreate the branch to get it back"
+				plans = append(plans, plan{t: t})
+				continue
+			}
+		}
 		switch {
 		case pNow == nil:
 			if cNow != nil && baseDef != nil {
@@ -214,6 +235,9 @@ func (s *syncer) run(dryRun bool) (sql.RowIter, error) {
 				continue
 			}
 			t.status, t.detail = "not synced", "comments and users are not synced; recreate the branch to get them"
+			if _, n := d.policy.Scope(name); n == "site" || n == "signups" || n == "registration_log" {
+				t.status, t.detail = "not synced", "network tables kept as the branch has them (the network's domain, sign-ups)"
+			}
 		}
 		plans = append(plans, pl)
 	}
@@ -461,7 +485,7 @@ func (s *syncer) syncRows(t *syncTable, pNow, cNow, baseDef *schema.Table) error
 		return nil
 	}
 	if idCols := d.policy.IdentityColumns(t.name); idCols != nil {
-		return s.syncByColumn(t, idCols[0], cols, pNow, cNow, baseDef, apply)
+		return s.syncByColumn(t, idCols, cols, pNow, cNow, baseDef, apply)
 	}
 
 	pWin, ok, err := d.st.GetTable(d.parent.ID, t.name, s.window)
@@ -525,6 +549,10 @@ func (s *syncer) syncRows(t *syncTable, pNow, cNow, baseDef *schema.Table) error
 			t.skip++
 			continue
 		}
+		if key, _ := cur["meta_key"].(string); kind == merge.KindBlogmeta && d.policy.SkipBlogmeta(key) {
+			t.skip++
+			continue
+		}
 		if dec.Action == merge.Apply && dec.Kind == merge.Insert && (kind == merge.KindPosts || kind == merge.KindTerms) {
 			if k := d.policy.NaturalKey(t.name, cur); k != "" {
 				if added == nil {
@@ -543,8 +571,30 @@ func (s *syncer) syncRows(t *syncTable, pNow, cNow, baseDef *schema.Table) error
 		if err := apply(id, dec, pRow, cRow, collide); err != nil {
 			return err
 		}
+		if kind == merge.KindBlogs && dec.Action == merge.Apply && dec.Kind == merge.Insert {
+			t.warnings = append(t.warnings, id+": subsite created on the parent; rewrite its domain in "+d.policy.Prefix+"blogs and its siteurl and home options on the branch")
+		}
 	}
 	return nil
+}
+
+// siteChange reports whether the table name has the prefix of a subsite the branch deleted (the parent had it at the
+// start of the window, the branch's <prefix>blogs no longer has it) or created (the branch has it, the parent does not).
+func (s *syncer) siteChange(name string) (deleted, added bool, err error) {
+	id, _ := s.d.policy.BlogID(name)
+	if id == "" {
+		return false, false, nil
+	}
+	if s.sites == nil {
+		s.sites = make([]map[string]bool, 3)
+		for i, side := range []readPoint{{s.d.branch.ID, s.d.snap}, {s.d.parent.ID, s.d.snap}, {s.d.parent.ID, s.window}} {
+			if s.sites[i], err = s.d.siteIDsAt(side.branch, side.ts); err != nil {
+				return false, false, err
+			}
+		}
+	}
+	branch, parent, parentBefore := s.sites[0], s.sites[1], s.sites[2]
+	return !branch[id] && parentBefore[id], branch[id] && !parent[id], nil
 }
 
 // dependsOnNotCopied reports whether the parent's row cur belongs to a post or other row of the same site scope that was
@@ -589,15 +639,21 @@ func (s *syncer) branchAdded(name string, cNow, baseDef *schema.Table) (map[stri
 	return out, nil
 }
 
-// syncByColumn は、列 idCol の値で行を対応づけて写す（wp_options の option_name）。行数が少ない表なので、全行を読む。
-func (s *syncer) syncByColumn(t *syncTable, idCol string, cols []string, pNow, cNow, baseDef *schema.Table,
+// syncByColumn copies rows matched by the values of the columns idCols (diffByColumn). The tables are small, so it reads
+// every row. A key that more than one row has on any side is not synced.
+func (s *syncer) syncByColumn(t *syncTable, idCols []string, cols []string, pNow, cNow, baseDef *schema.Table,
 	apply func(id string, dec merge.Decision, pRow, cRow sql.Row, collide bool) error) error {
 	d := s.d
 	var raw [3]map[string]sql.Row
+	dups := map[string]bool{}
 	for i, side := range []rowSide{{s.base.branch, baseDef, s.base.ts}, {d.branch.ID, cNow, d.snap}, {d.parent.ID, pNow, d.snap}} {
 		raw[i] = map[string]sql.Row{}
 		err := d.scanRows(side.branch, side.def, side.ts, func(_ []byte, row sql.Row) error {
-			raw[i][fmt.Sprint(toMergeRow(side.def, row)[idCol])] = row
+			k := identityKey(idCols, toMergeRow(side.def, row))
+			if _, ok := raw[i][k]; ok {
+				dups[k] = true
+			}
+			raw[i][k] = row
 			return nil
 		})
 		if err != nil {
@@ -625,11 +681,20 @@ func (s *syncer) syncByColumn(t *syncTable, idCol string, cols []string, pNow, c
 		if dec.Branch == merge.None || dec.Action == merge.NoOp {
 			continue
 		}
-		if skip, _ := d.policy.SkipOption(k); skip {
+		cur := mP
+		if cur == nil {
+			cur = mbP
+		}
+		if skip, _ := d.policy.SkipIdentified(t.name, cur); skip {
 			t.skip++
 			continue
 		}
-		if err := apply(idCol+"="+k, dec, raw[2][k], raw[1][k], false); err != nil {
+		if dups[k] {
+			t.skip++
+			t.warnings = append(t.warnings, k+": more than one row has this key on one side; not synced")
+			continue
+		}
+		if err := apply(k, dec, raw[2][k], raw[1][k], false); err != nil {
 			return err
 		}
 	}

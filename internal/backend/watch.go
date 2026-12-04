@@ -140,8 +140,14 @@ func watchedOption(name string) bool {
 	return watchedOptions[name] || name == "active_plugins" || strings.HasSuffix(name, "user_roles")
 }
 
+// watchedSitemeta reports whether the network option key is watched: super admins, network-wide plugins, and the network
+// admin's email and user (merged from branches since stage 134).
 func watchedSitemeta(key string) bool {
-	return key == "site_admins" || key == "active_sitewide_plugins"
+	switch key {
+	case "site_admins", "active_sitewide_plugins", "admin_email", "admin_user_id":
+		return true
+	}
+	return false
 }
 
 // watchString は、行 row の列 col の値を文字列で返す。行がなければ空。
@@ -294,6 +300,8 @@ func (n *watchNote) changes() []string {
 		case "active_sitewide_plugins":
 			return pluginChanges("network plugins", before, after)
 		case "site_admins":
+		case "admin_email", "admin_user_id":
+			return []string{fmt.Sprintf("network option %s: %s -> %s", key, watchValue(n.old, before), watchValue(n.new, after))}
 		default:
 			return nil
 		}

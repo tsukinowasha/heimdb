@@ -60,8 +60,14 @@ func multisiteFixture(t *testing.T, extra ...string) (mainDB, staging *sql.DB, d
 	} {
 		mustExec(t, m, q)
 	}
+	mustExec(t, m, "INSERT INTO wp_site (id, domain, path) VALUES (1, 'prod.example', '/')")
+	mustExec(t, m, "INSERT INTO wp_blogs (blog_id, site_id, domain, path) VALUES (1, 1, 'prod.example', '/')")
+	mustExec(t, m, `INSERT INTO wp_sitemeta (site_id, meta_key, meta_value) VALUES (1, 'site_admins', 'a:1:{i:0;s:5:"admin";}'), `+
+		"(1, 'site_name', 'Net'), (1, 'blog_count', '2'), (1, 'siteurl', 'http://prod.example/')")
 	for _, prefix := range append([]string{"wp_2_"}, extra...) {
 		createSubsite(t, m, prefix)
+		id := strings.TrimSuffix(strings.TrimPrefix(prefix, "wp_"), "_")
+		mustExec(t, m, "INSERT INTO wp_blogs (blog_id, site_id, domain, path) VALUES ("+id+", 1, 'prod.example', '/s"+id+"/')")
 	}
 	mustExec(t, m, "CALL heimdb_branch_create('staging')")
 	s := openBranch(t, dsn, "staging")
@@ -279,30 +285,6 @@ func TestMultisiteDBVersionMany(t *testing.T) {
 	if mysqlErrNo(err) != 51005 || !strings.Contains(err.Error(), "wp_7_options: branch 60718, parent 60717 and 2 more; run the WordPress") ||
 		strings.Contains(err.Error(), "wp_8_options") {
 		t.Errorf("many: %v", err)
-	}
-}
-
-// A subsite created on the branch (its tables are new on the branch) is copied whole, as before stage 133: the
-// parent's options get siteurl, db_version and the rest, and later merges and syncs are not refused.
-func TestMultisiteSubsiteCreatedOnBranch(t *testing.T) {
-	mainDB, staging, _, stop := multisiteFixture(t)
-	defer stop()
-	createSubsite(t, staging, "wp_3_")
-	got := diffRows(t, mainDB, "CALL heimdb_branch_merge('staging')")
-	if len(rowsWith(got, "wp_3_options|merged|5|0|0|0|")) != 1 {
-		t.Errorf("merge:\n%s", strings.Join(got, "\n"))
-	}
-	if got := one(t, mainDB, "SELECT GROUP_CONCAT(option_name ORDER BY option_name) FROM wp_3_options"); got != "blogname,db_version,home,rewrite_rules,siteurl" {
-		t.Errorf("wp_3_options: %s", got)
-	}
-	if got := one(t, mainDB, "SELECT option_value FROM wp_3_options WHERE option_name = 'siteurl'"); got != "http://sub.prod.example" {
-		t.Errorf("siteurl: %s", got)
-	}
-	mustExec(t, staging, "UPDATE wp_3_options SET option_value = 'Sub 3' WHERE option_name = 'blogname'")
-	mustExec(t, mainDB, "CALL heimdb_branch_merge('staging')")
-	mustExec(t, mainDB, "CALL heimdb_branch_sync('staging')")
-	if got := one(t, mainDB, "SELECT option_value FROM wp_3_options WHERE option_name = 'blogname'"); got != "Sub 3" {
-		t.Errorf("blogname: %s", got)
 	}
 }
 

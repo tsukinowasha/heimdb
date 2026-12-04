@@ -229,6 +229,9 @@ func (p *Provider) branchMerge(ctx *sql.Context, branchName string, dryRun bool)
 		switch t.Status {
 		case statusSchemaDiffers, statusDroppedOnBranch, statusDroppedOnParent:
 			status = t.Status + " (not merged)"
+		case statusSiteNotMerged:
+			out = append(out, sql.Row{t.Name, t.Status, zero, zero, zero, zero, zero, zero, zero, t.Detail})
+			continue
 		case statusExcluded:
 			// 件数は、反映しなかったブランチの側の変更（段階 60）。
 			out = append(out, sql.Row{t.Name, statusExcluded, ins, upd, del, zero, zero, zero, zero, t.Detail})
