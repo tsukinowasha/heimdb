@@ -281,7 +281,8 @@ type differ struct {
 	// snap は両側の「今」として読む時刻。
 	snap    uint64
 	schemas map[*schema.Table]sql.PrimaryKeySchema
-	// parentDefs は、onParent で読んだ親の今の定義（接頭辞の後の名前から。親にない表は nil）。
+	// parentDefs holds the parent's current definitions read by onParent, by lowercase full table name (nil for a
+	// table the parent does not have).
 	parentDefs map[string]*schema.Table
 	// defaults は、定義ごとの列のリテラルの既定値（defaultsOf）。convCtx は、行の値の型を変える context（使い回す）。
 	defaults map[*schema.Table][]colDefault
@@ -296,15 +297,16 @@ type differ struct {
 	resolutions []store.Resolution
 	// excludes は、マージから外す表のパターン（段階 60）。
 	excludes []string
-	// notCreated は、ブランチで追加したが親に作らない記事、ターム、term_taxonomy の ID（それにぶら下がる行も反映しない）。
+	// notCreated holds the posts, terms and term_taxonomy rows added on the branch that the merge does not create on
+	// the parent (rows that belong to them are not merged either). created holds the ones this merge creates.
+	// revived holds the ones a previous merge did not apply (skipped by policy, resolved to the parent) that this merge
+	// creates; rows that belong to them are candidates even if unchanged. The IDs are keyed by site scope
+	// (scopedID), so wp_posts ID 5 and wp_2_posts ID 5 never mix (stage 133).
 	notCreated map[merge.Kind]map[string]bool
-	// created は、このマージで親に作る記事、ターム、term_taxonomy の ID。
-	created map[merge.Kind]map[string]bool
-	// revived は、前のマージで反映しなかった（方針で飛ばした、親の側で解決した）が、今回は親に作る記事、ターム、
-	// term_taxonomy の ID。それにぶら下がる行は、変わっていなくても候補にする。
-	revived map[merge.Kind]map[string]bool
-	// deletedPosts はブランチで削除して親に反映する記事の ID。
-	deletedPosts []string
+	created    map[merge.Kind]map[string]bool
+	revived    map[merge.Kind]map[string]bool
+	// deletedPosts holds the IDs of posts deleted on the branch that the merge deletes on the parent, by site scope.
+	deletedPosts map[string][]string
 	// versionOnly は、db_version の違いをエラーにせず versionNote に記録する（差分の要約。段階 44）。
 	versionOnly bool
 	versionNote string
@@ -353,13 +355,34 @@ func (p *Provider) newDiffer(branchName string) (*differ, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A multisite network: the parent's latest tables (as detectPrefixes reads them) have <prefix>blogs. Subsite
+	// tables then follow the main site's rules, each subsite as its own scope (stage 133).
+	_, network, err := p.st.GetTable(parent.ID, prefix+"blogs", store.Latest)
+	if err != nil {
+		return nil, err
+	}
 	return &differ{
-		st: p.st, policy: merge.Policy{Prefix: prefix}, branch: b, parent: parent, base: base, bases: bases, excludes: excludes,
+		st: p.st, policy: merge.Policy{Prefix: prefix, Network: network}, branch: b, parent: parent, base: base, bases: bases, excludes: excludes,
 		snap: p.st.LastCommitted(), schemas: map[*schema.Table]sql.PrimaryKeySchema{}, resolutions: res,
-		notCreated: map[merge.Kind]map[string]bool{merge.KindPosts: {}, merge.KindTerms: {}, merge.KindTermTaxonomy: {}},
-		revived:    map[merge.Kind]map[string]bool{merge.KindPosts: {}, merge.KindTerms: {}, merge.KindTermTaxonomy: {}},
-		created:    map[merge.Kind]map[string]bool{merge.KindPosts: {}, merge.KindTerms: {}, merge.KindTermTaxonomy: {}},
+		notCreated:   map[merge.Kind]map[string]bool{merge.KindPosts: {}, merge.KindTerms: {}, merge.KindTermTaxonomy: {}},
+		revived:      map[merge.Kind]map[string]bool{merge.KindPosts: {}, merge.KindTerms: {}, merge.KindTermTaxonomy: {}},
+		created:      map[merge.Kind]map[string]bool{merge.KindPosts: {}, merge.KindTerms: {}, merge.KindTermTaxonomy: {}},
+		deletedPosts: map[string][]string{},
 	}, nil
+}
+
+// scope returns the site scope of a table (merge.Policy.Scope): a subsite's prefix (wp_2_) for its blog tables,
+// otherwise the main prefix (also for tables without the prefix).
+func (d *differ) scope(table string) string {
+	if s, _ := d.policy.Scope(table); s != "" {
+		return s
+	}
+	return strings.ToLower(d.policy.Prefix)
+}
+
+// scopedID is the key of a post, term or term_taxonomy ID of the site scope in notCreated, created and revived.
+func scopedID(scope string, id any) string {
+	return scope + "\x00" + fmt.Sprint(id)
 }
 
 // diff は、すべてのテーブルの差分を求める。記事のメタやタームの関連の判定は記事とタームの判定に依存するので、
@@ -414,32 +437,82 @@ func (d *differ) diff() ([]*tableDiff, error) {
 	return out, nil
 }
 
-// checkDBVersion は、両側の db_version が同じかを確かめる。
+// checkDBVersion checks that both sides have the same db_version: in the main site's options and, on a multisite
+// network, in each subsite's options that both sides have (stage 133). A subsite is left out if its options table is
+// excluded from merges or either side has no db_version row in it. If only the main site differs, the note gives its
+// versions; otherwise it names each differing table (up to 10).
 func (d *differ) checkDBVersion() error {
-	name := d.policy.Prefix + "options"
-	var versions [2]any
-	for i, b := range []uint64{d.branch.ID, d.parent.ID} {
-		def, ok, err := d.st.GetTable(b, name, d.snap)
-		if err != nil || !ok {
+	main := strings.ToLower(d.policy.Prefix + "options")
+	tables := []string{main}
+	if d.policy.Network {
+		defs, err := d.st.ListTables(d.parent.ID, d.snap)
+		if err != nil {
 			return err
+		}
+		var subsites []string
+		for _, def := range defs {
+			scope, name := d.policy.Scope(def.Name)
+			if name != "options" || scope == strings.ToLower(d.policy.Prefix) {
+				continue
+			}
+			if pattern, core := exclusion(d.excludes, d.policy.Prefix, def.Name); pattern != "" && !core {
+				continue // excluded from merges: its rows are not compared, so its version does not matter
+			}
+			subsites = append(subsites, strings.ToLower(def.Name))
+		}
+		sort.Strings(subsites)
+		tables = append(tables, subsites...)
+	}
+	var diffs []string
+	for _, name := range tables {
+		versions, ok, err := d.dbVersions(name)
+		if err != nil {
+			return err
+		}
+		if !ok || (name != main && (versions[0] == nil || versions[1] == nil)) || merge.Equal(versions[0], versions[1]) {
+			continue
+		}
+		diffs = append(diffs, fmt.Sprintf("%s: branch %v, parent %v", name, versions[0], versions[1]))
+	}
+	if len(diffs) == 0 {
+		return nil
+	}
+	var note string
+	if len(diffs) == 1 && strings.HasPrefix(diffs[0], main+": ") {
+		note = strings.TrimPrefix(diffs[0], main+": ") // the main site alone: the message as before stage 133
+	} else {
+		more := ""
+		if len(diffs) > 10 {
+			more = fmt.Sprintf(" and %d more", len(diffs)-10)
+			diffs = diffs[:10]
+		}
+		note = strings.Join(diffs, "; ") + more
+	}
+	note += "; run the WordPress database upgrade on both sides before merging"
+	if d.versionOnly {
+		d.versionNote = note
+		return nil
+	}
+	return refuseDBVersionDiffers.errorf("db_version differs (%s)", note)
+}
+
+// dbVersions returns the db_version option (nil if there is no row) of the options table name on the branch and the
+// parent; ok is false if either side does not have the table.
+func (d *differ) dbVersions(name string) (versions [2]any, ok bool, err error) {
+	for i, b := range []uint64{d.branch.ID, d.parent.ID} {
+		def, found, err := d.st.GetTable(b, name, d.snap)
+		if err != nil || !found {
+			return versions, false, err
 		}
 		rows, err := d.optionsByName(b, def, d.snap)
 		if err != nil {
-			return err
+			return versions, false, err
 		}
 		if r := rows["db_version"]; r != nil {
 			versions[i] = r["option_value"]
 		}
 	}
-	if !merge.Equal(versions[0], versions[1]) {
-		note := fmt.Sprintf("branch %v, parent %v; run the WordPress database upgrade on both sides before merging", versions[0], versions[1])
-		if d.versionOnly {
-			d.versionNote = note
-			return nil
-		}
-		return refuseDBVersionDiffers.errorf("db_version differs (%s)", note)
-	}
-	return nil
+	return versions, true, nil
 }
 
 func (d *differ) diffTable(name string) (*tableDiff, error) {
@@ -650,8 +723,8 @@ func (d *differ) diffByPK(t *tableDiff, cols []string, baseB, nowB, baseP, nowP 
 	if err != nil {
 		return err
 	}
-	kind := d.policy.Kind(t.Name)
-	if pks, err = d.addRevivedDependents(kind, nowB, pks); err != nil {
+	kind, scope := d.policy.Kind(t.Name), d.scope(t.Name)
+	if pks, err = d.addRevivedDependents(kind, scope, nowB, pks); err != nil {
 		return err
 	}
 	var parentAdded map[string]sql.Row
@@ -731,7 +804,7 @@ func (d *differ) diffByPK(t *tableDiff, cols []string, baseB, nowB, baseP, nowP 
 		if dec.Action == merge.Conflict && dec.Branch == merge.Insert && rows[3] != nil && autoIncPK {
 			r.Forbid = "different rows have the same auto-increment ID"
 		}
-		if err := d.applyPolicy(t, kind, &r, cur, cols, parentAdded); err != nil {
+		if err := d.applyPolicy(t, kind, scope, &r, cur, cols, parentAdded); err != nil {
 			return err
 		}
 		var dup merge.Row
@@ -747,7 +820,7 @@ func (d *differ) diffByPK(t *tableDiff, cols []string, baseB, nowB, baseP, nowP 
 		d.resolve(t, &r)
 		op, ok := r.effect()
 		if tracked && rows[1] != nil {
-			id := fmt.Sprint(rows[1][curDef.PKOrdinals[0]])
+			id := scopedID(scope, rows[1][curDef.PKOrdinals[0]])
 			switch {
 			case ok && op.Kind == merge.Insert:
 				d.created[kind][id] = true
@@ -759,7 +832,7 @@ func (d *differ) diffByPK(t *tableDiff, cols []string, baseB, nowB, baseP, nowP 
 			}
 		}
 		if ok && op.Kind == merge.Delete && kind == merge.KindPosts {
-			d.deletedPosts = append(d.deletedPosts, fmt.Sprint(cur["id"]))
+			d.deletedPosts[scope] = append(d.deletedPosts[scope], fmt.Sprint(cur["id"]))
 		}
 		if r.Resolution == "branch" && r.DupRow != nil {
 			t.Warnings = append(t.Warnings, rowWarning{ID: r.ID, Detail: "copied onto the parent's row; meta and term relationships of the branch row are not merged"})
@@ -774,8 +847,8 @@ func (d *differ) diffByPK(t *tableDiff, cols []string, baseB, nowB, baseP, nowP 
 			t.Rows = append(t.Rows, r)
 		}
 	}
-	if kind == merge.KindPosts && len(d.deletedPosts) > 0 {
-		if err := d.warnOrphanComments(t); err != nil {
+	if kind == merge.KindPosts && len(d.deletedPosts[scope]) > 0 {
+		if err := d.warnOrphanComments(t, scope); err != nil {
 			return err
 		}
 	}
@@ -796,9 +869,10 @@ var dependsOn = map[merge.Kind][]dependency{
 	merge.KindTermRelationships: {{"object_id", merge.KindPosts}, {"term_taxonomy_id", merge.KindTermTaxonomy}},
 }
 
-// addRevivedDependents は、今回親に作る（前のマージで反映しなかった）記事などにぶら下がる、ブランチで作った行を候補 pks に
-// 加える。ぶら下がる行は前のマージから変わっていないことがあるため。
-func (d *differ) addRevivedDependents(kind merge.Kind, nowB *schema.Table, pks [][]byte) ([][]byte, error) {
+// addRevivedDependents adds to the candidates pks the rows made on the branch that belong to posts and others of the
+// same site scope that this merge creates on the parent after a previous merge did not apply them (the dependent rows
+// may be unchanged since that merge).
+func (d *differ) addRevivedDependents(kind merge.Kind, scope string, nowB *schema.Table, pks [][]byte) ([][]byte, error) {
 	deps := dependsOn[kind]
 	need := false
 	for _, dep := range deps {
@@ -825,7 +899,7 @@ func (d *differ) addRevivedDependents(kind merge.Kind, nowB *schema.Table, pks [
 		}
 		m := toMergeRow(nowB, row)
 		for _, dep := range deps {
-			if m != nil && d.revived[dep.kind][fmt.Sprint(m[dep.col])] {
+			if m != nil && d.revived[dep.kind][scopedID(scope, m[dep.col])] {
 				pks = append(pks, pk)
 				seen[string(pk)] = true
 				break
@@ -916,9 +990,10 @@ func literalDefault(col *sql.Column, def *string) (any, bool) {
 	return v, err == nil
 }
 
-// applyPolicy は、WordPress のテーブルの方針で判定を変える。cur はブランチの今の行（削除ならその前の行）、cols は
-// 比べる列、parentAdded は親で基準より後に追加された行の、自然なキーから行への対応。
-func (d *differ) applyPolicy(t *tableDiff, kind merge.Kind, r *rowDiff, cur merge.Row, cols []string, parentAdded map[string]sql.Row) error {
+// applyPolicy changes the decision by the policy for WordPress tables. scope is the table's site scope (the rows it
+// belongs to are in the same scope), cur is the branch's current row (the row before, for a delete), cols are the
+// compared columns, and parentAdded maps the natural keys of rows added on the parent after the base to the rows.
+func (d *differ) applyPolicy(t *tableDiff, kind merge.Kind, scope string, r *rowDiff, cur merge.Row, cols []string, parentAdded map[string]sql.Row) error {
 	dec := &r.Decision
 	skip := func(reason string) {
 		if dec.Action != merge.NoOp {
@@ -939,7 +1014,7 @@ func (d *differ) applyPolicy(t *tableDiff, kind merge.Kind, r *rowDiff, cur merg
 		}
 	}
 	for _, dep := range dependsOn[kind] {
-		if d.notCreated[dep.kind][fmt.Sprint(cur[dep.col])] {
+		if d.notCreated[dep.kind][scopedID(scope, cur[dep.col])] {
 			skip(fmt.Sprintf("belongs to a %s that is not merged", depName[dep.kind]))
 			break
 		}
@@ -948,10 +1023,10 @@ func (d *differ) applyPolicy(t *tableDiff, kind merge.Kind, r *rowDiff, cur merg
 	// 記事に、後からメタを足した、など。親に孤児の行を入れない）。
 	if dec.Action == merge.Apply && dec.Kind == merge.Insert {
 		for _, dep := range dependsOn[kind] {
-			if d.created[dep.kind][fmt.Sprint(cur[dep.col])] {
+			if d.created[dep.kind][scopedID(scope, cur[dep.col])] {
 				continue
 			}
-			ok, err := d.onParent(dependsTable[dep.kind], cur[dep.col])
+			ok, err := d.onParent(scope+dependsTable[dep.kind], cur[dep.col])
 			if err != nil {
 				return err
 			}
@@ -1150,7 +1225,7 @@ func (d *differ) userExists(id any) (bool, error) {
 	if id == nil || fmt.Sprint(id) == "0" {
 		return true, nil
 	}
-	return d.onParent("users", id)
+	return d.onParent(d.policy.Prefix+"users", id) // users are global to a multisite network
 }
 
 // depName は、ぶら下がる先の種類の、理由に書く名前。
@@ -1159,12 +1234,14 @@ var depName = map[merge.Kind]string{merge.KindPosts: "post", merge.KindTerms: "t
 // dependsTable は、ぶら下がる先の種類のテーブル（接頭辞の後）。
 var dependsTable = map[merge.Kind]string{merge.KindPosts: "posts", merge.KindTerms: "terms", merge.KindTermTaxonomy: "term_taxonomy"}
 
-// onParent は、親のテーブル table（接頭辞の後）に、主キーが id の行が今あるかを返す。
+// onParent reports whether the parent's table (full name, with the site's prefix) now has the row whose primary key
+// is id.
 func (d *differ) onParent(table string, id any) (bool, error) {
+	table = strings.ToLower(table)
 	def, ok := d.parentDefs[table]
 	if !ok {
 		var err error
-		if def, ok, err = d.st.GetTable(d.parent.ID, d.policy.Prefix+table, d.snap); err != nil {
+		if def, ok, err = d.st.GetTable(d.parent.ID, table, d.snap); err != nil {
 			return false, err
 		}
 		if !ok {
@@ -1173,7 +1250,7 @@ func (d *differ) onParent(table string, id any) (bool, error) {
 		if d.parentDefs == nil {
 			d.parentDefs = map[string]*schema.Table{}
 		}
-		d.parentDefs[table] = def // ぶら下がる行ごとに呼ぶので、定義を読み直さない（スナップショットは differ ごとに固定）
+		d.parentDefs[table] = def // called for every dependent row, so do not read the definition again (the snapshot is fixed per differ)
 	}
 	if def == nil {
 		return false, nil
@@ -1195,14 +1272,14 @@ func (d *differ) onParent(table string, id any) (bool, error) {
 	return r != nil, err
 }
 
-// warnOrphanComments は、ブランチで削除した記事のコメントが親に残るなら警告する。
-func (d *differ) warnOrphanComments(t *tableDiff) error {
-	def, ok, err := d.st.GetTable(d.parent.ID, d.policy.Prefix+"comments", d.snap)
+// warnOrphanComments warns if comments on posts of the site scope deleted on the branch remain on the parent.
+func (d *differ) warnOrphanComments(t *tableDiff, scope string) error {
+	def, ok, err := d.st.GetTable(d.parent.ID, scope+"comments", d.snap)
 	if err != nil || !ok {
 		return err
 	}
 	deleted := map[string]int{}
-	for _, id := range d.deletedPosts {
+	for _, id := range d.deletedPosts[scope] {
 		deleted[id] = 0
 	}
 	err = d.scanRows(d.parent.ID, def, d.snap, func(_ []byte, row sql.Row) error {
@@ -1215,7 +1292,7 @@ func (d *differ) warnOrphanComments(t *tableDiff) error {
 	if err != nil {
 		return err
 	}
-	for _, id := range d.deletedPosts {
+	for _, id := range d.deletedPosts[scope] {
 		if n := deleted[id]; n > 0 {
 			t.Warnings = append(t.Warnings, rowWarning{ID: "ID=" + id, Detail: fmt.Sprintf("%d comments on the parent belong to this deleted post", n)})
 		}
@@ -1273,7 +1350,9 @@ func (d *differ) diffByColumn(t *tableDiff, idCol string, cols []string, baseB, 
 		if dec.Branch == merge.None {
 			continue
 		}
-		if skip, reason := d.policy.SkipOption(k); skip && dec.Action != merge.NoOp {
+		// A table new on the branch (a subsite created on the branch) is copied whole, as before stage 133: without
+		// siteurl, db_version and the like the parent's new site would not work, and later merges would be refused.
+		if skip, reason := d.policy.SkipOption(k); skip && dec.Action != merge.NoOp && nowP != nil {
 			dec.Action, dec.Kind, dec.Columns, dec.Reason = merge.Skip, merge.None, nil, reason
 		}
 		if dec.Action != merge.NoOp {

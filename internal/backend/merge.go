@@ -181,7 +181,7 @@ func (p *Provider) branchMerge(ctx *sql.Context, branchName string, dryRun bool)
 	}
 	failed := func(err error) (sql.RowIter, error) { return nil, err }
 
-	m := &merger{ctx: ctx, tx: tx, db: parentDB, d: d, target: d.parent.ID, insertedPosts: map[string]bool{}, touchedPosts: map[string]bool{}, touchedTT: map[string]bool{}, defs: map[string]*schema.Table{}, wrote: wrote}
+	m := &merger{ctx: ctx, tx: tx, db: parentDB, d: d, target: d.parent.ID, sites: map[string]*siteCounts{}, defs: map[string]*schema.Table{}, wrote: wrote}
 	for _, t := range tables {
 		if t.ParentDef != nil {
 			m.defs[strings.ToLower(t.Name)] = t.ParentDef
@@ -339,13 +339,39 @@ type merger struct {
 	target uint64
 
 	applied int
-	// insertedPosts はブランチから入った記事、touchedPosts は状態が変わりうる記事、touchedTT は件数が変わりうるタームの
-	// term_taxonomy_id。
-	insertedPosts, touchedPosts, touchedTT map[string]bool
+	// sites holds, by site scope (differ.scope), what to recount after the merge. A scope is there once the merge
+	// wrote a row of one of its tables; recount and clearRewriteRules work on those scopes (stage 133).
+	sites map[string]*siteCounts
 	// defs は、マージで書く親のテーブルの定義（新しく作ったテーブルと、書き直したテーブルはまだ確定していない）。
 	defs map[string]*schema.Table
 	// wrote は、マージが書いた親のテーブルの名前。
 	wrote map[string]bool
+}
+
+// siteCounts is what to recount in one site scope: insertedPosts are the posts that came from the branch, touchedPosts
+// the posts whose status may have changed, and touchedTT the term_taxonomy_ids whose counts may have changed.
+type siteCounts struct {
+	insertedPosts, touchedPosts, touchedTT map[string]bool
+}
+
+// site returns the counts of the site scope, marking the scope as written.
+func (m *merger) site(scope string) *siteCounts {
+	sc, ok := m.sites[scope]
+	if !ok {
+		sc = &siteCounts{insertedPosts: map[string]bool{}, touchedPosts: map[string]bool{}, touchedTT: map[string]bool{}}
+		m.sites[scope] = sc
+	}
+	return sc
+}
+
+// siteScopes returns the written site scopes in order.
+func (m *merger) siteScopes() []string {
+	out := make([]string, 0, len(m.sites))
+	for s := range m.sites {
+		out = append(out, s)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func (m *merger) applyTable(t *tableDiff) error {
@@ -436,7 +462,7 @@ func (m *merger) applyTable(t *tableDiff) error {
 		}
 		m.applied++
 		m.wrote[t.ParentDef.Name] = true
-		m.track(kind, t.ParentDef, op, before, after)
+		m.track(kind, m.d.scope(t.Name), t.ParentDef, op, before, after)
 		if r.pk != nil {
 			r.BranchRow, r.ParentRow = nil, nil // 読み直した値は持ち続けない
 		}
@@ -444,8 +470,9 @@ func (m *merger) applyTable(t *tableDiff) error {
 	return nil
 }
 
-// track は、マージの後に数え直す記事とタームを記録する。
-func (m *merger) track(kind merge.Kind, def *schema.Table, op rowOp, before, after sql.Row) {
+// track records the posts and terms of the site scope to recount after the merge.
+func (m *merger) track(kind merge.Kind, scope string, def *schema.Table, op rowOp, before, after sql.Row) {
+	sc := m.site(scope)
 	for _, row := range []sql.Row{before, after} {
 		if row == nil {
 			continue
@@ -454,12 +481,12 @@ func (m *merger) track(kind merge.Kind, def *schema.Table, op rowOp, before, aft
 		switch kind {
 		case merge.KindPosts:
 			id := fmt.Sprint(mr["id"])
-			m.touchedPosts[id] = true
+			sc.touchedPosts[id] = true
 			if op.Kind == merge.Insert {
-				m.insertedPosts[id] = true
+				sc.insertedPosts[id] = true
 			}
 		case merge.KindTermRelationships, merge.KindTermTaxonomy:
-			m.touchedTT[fmt.Sprint(mr["term_taxonomy_id"])] = true
+			sc.touchedTT[fmt.Sprint(mr["term_taxonomy_id"])] = true
 		}
 	}
 }
@@ -478,12 +505,13 @@ func copyColumns(from, to *schema.Table, src, base sql.Row, want func(col string
 	return out
 }
 
-// parentTable は、親の今のテーブル name を、マージのトランザクションに書けるエディタとともに返す。なければ nil。
-func (m *merger) parentTable(name string) (*Table, *editor, error) {
-	def, ok := m.defs[strings.ToLower(m.d.policy.Prefix+name)]
+// parentTable returns the parent's current table name of the site scope (scope + name), with an editor that writes
+// in the merge's transaction; nil if there is none.
+func (m *merger) parentTable(scope, name string) (*Table, *editor, error) {
+	def, ok := m.defs[strings.ToLower(scope+name)]
 	if !ok {
 		var err error
-		if def, ok, err = m.d.st.GetTable(m.target, m.d.policy.Prefix+name, store.Latest); err != nil || !ok {
+		if def, ok, err = m.d.st.GetTable(m.target, scope+name, store.Latest); err != nil || !ok {
 			return nil, nil, err
 		}
 	}
@@ -505,9 +533,20 @@ func (m *merger) scanLatest(t *Table, fn func(row sql.Row) error) error {
 	})
 }
 
-// recount は、ブランチから入った記事のコメント数と、影響したタームの件数を親の側で数え直す。
+// recount recounts, in each site scope the merge wrote, the comment counts of the posts that came from the branch and
+// the counts of the affected terms on the parent's side.
 func (m *merger) recount() error {
-	posts, postsEd, err := m.parentTable("posts")
+	for _, scope := range m.siteScopes() {
+		if err := m.recountSite(scope, m.sites[scope]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// recountSite is recount for one site scope.
+func (m *merger) recountSite(scope string, sc *siteCounts) error {
+	posts, postsEd, err := m.parentTable(scope, "posts")
 	if err != nil || posts == nil {
 		return err
 	}
@@ -521,8 +560,8 @@ func (m *merger) recount() error {
 	}
 
 	// コメント数: 承認済みのコメントの数（wp_update_comment_count と同じ）。
-	if len(m.insertedPosts) > 0 {
-		comments, _, err := m.parentTable("comments")
+	if len(sc.insertedPosts) > 0 {
+		comments, _, err := m.parentTable(scope, "comments")
 		if err != nil {
 			return err
 		}
@@ -538,18 +577,18 @@ func (m *merger) recount() error {
 				return err
 			}
 		}
-		for id := range m.insertedPosts {
+		for id := range sc.insertedPosts {
 			if err := m.setColumn(postsEd, byID[id], "comment_count", counts[id]); err != nil {
 				return err
 			}
 		}
 	}
 
-	rels, _, err := m.parentTable("term_relationships")
+	rels, _, err := m.parentTable(scope, "term_relationships")
 	if err != nil {
 		return err
 	}
-	tt, ttEd, err := m.parentTable("term_taxonomy")
+	tt, ttEd, err := m.parentTable(scope, "term_taxonomy")
 	if err != nil || rels == nil || tt == nil {
 		return err
 	}
@@ -558,8 +597,8 @@ func (m *merger) recount() error {
 		r := toMergeRow(rels.def, row)
 		ttID, obj := fmt.Sprint(r["term_taxonomy_id"]), fmt.Sprint(r["object_id"])
 		objects[ttID] = append(objects[ttID], obj)
-		if m.touchedPosts[obj] {
-			m.touchedTT[ttID] = true
+		if sc.touchedPosts[obj] {
+			sc.touchedTT[ttID] = true
 		}
 		return nil
 	}); err != nil {
@@ -568,7 +607,7 @@ func (m *merger) recount() error {
 	return m.scanLatestCollect(tt, func(row sql.Row) error {
 		r := toMergeRow(tt.def, row)
 		id := fmt.Sprint(r["term_taxonomy_id"])
-		if !m.touchedTT[id] {
+		if !sc.touchedTT[id] {
 			return nil
 		}
 		return m.setColumn(ttEd, row, "count", termCount(fmt.Sprint(r["taxonomy"]), objects[id], byID, posts.def))
@@ -647,9 +686,20 @@ func setColumn(ctx *sql.Context, ed *editor, row sql.Row, col string, v int64) (
 	return true, ed.Update(ctx, row, next)
 }
 
-// clearRewriteRules は、親の rewrite_rules を空にする（WordPress が次のリクエストで作り直す）。
+// clearRewriteRules empties the parent's rewrite_rules (WordPress rebuilds them on the next request) in each site scope
+// the merge wrote.
 func (m *merger) clearRewriteRules() error {
-	options, ed, err := m.parentTable("options")
+	for _, scope := range m.siteScopes() {
+		if err := m.clearSiteRewriteRules(scope); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// clearSiteRewriteRules is clearRewriteRules for one site scope.
+func (m *merger) clearSiteRewriteRules(scope string) error {
+	options, ed, err := m.parentTable(scope, "options")
 	if err != nil || options == nil {
 		return err
 	}

@@ -31,7 +31,9 @@ const (
 	statusNotExcluded = "not excluded"
 )
 
-// coreTables は、WordPress 本体の表の名前（接頭辞を除く）。マルチサイトの表（wp_2_posts など）は、もともとマージの規則の外。
+// coreTables are the names of WordPress core tables (after the prefix). A multisite subsite's tables (wp_2_posts and
+// others) are not core tables: they follow the main site's rules on a network (stage 133), but an exclusion pattern
+// can still exclude them.
 var coreTables = []string{
 	"posts", "postmeta", "options", "comments", "commentmeta", "terms", "term_taxonomy", "term_relationships",
 	"termmeta", "links", "users", "usermeta",
