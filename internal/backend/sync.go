@@ -87,8 +87,8 @@ func (p *Provider) syncBranch(ctx *sql.Context, branchName, mode string, dryRun 
 	}
 	s := &syncer{p: p, ctx: ctx, tx: tx, d: d, db: db, mode: mode,
 		notCopied: map[merge.Kind]map[string]bool{merge.KindPosts: {}, merge.KindTerms: {}, merge.KindTermTaxonomy: {}}}
-	s.m = &merger{ctx: ctx, tx: tx, db: db, d: d, target: b.ID, insertedPosts: map[string]bool{}, touchedPosts: map[string]bool{},
-		touchedTT: map[string]bool{}, defs: map[string]*schema.Table{}, wrote: map[string]bool{}}
+	s.m = &merger{ctx: ctx, tx: tx, db: db, d: d, target: b.ID, sites: map[string]*siteCounts{}, defs: map[string]*schema.Table{},
+		wrote: map[string]bool{}}
 	bases := d.bases
 	s.merged = bases.Merge.ParentTS != b.ForkedAt // マージの記録がある（記録のキーはマージのコミット時刻で、分岐時刻より後）
 	switch {
@@ -121,7 +121,8 @@ type syncer struct {
 	// merged は、マージの記録があること。基準がマージの時点のブランチ（直近がマージ）なら、ID の衝突を見分けるのに
 	// 親のマージの時点も読む。
 	merged bool
-	// notCopied は、写さなかった親の記事、ターム、term_taxonomy の ID（それにぶら下がる行も写さない）。
+	// notCopied holds the IDs of the parent's posts, terms and term_taxonomy rows not copied (rows that belong to them
+	// are not copied either), keyed by site scope (scopedID).
 	notCopied map[merge.Kind]map[string]bool
 	// conflicts は、解決していない競合（mode が空のとき）。
 	conflicts []string
@@ -371,7 +372,7 @@ func (s *syncer) copyTable(t *syncTable, pNow, def *schema.Table) error {
 		}
 		t.ins++
 		s.m.applied++
-		s.m.track(kind, def, rowOp{Kind: merge.Insert}, nil, row)
+		s.m.track(kind, s.d.scope(t.name), def, rowOp{Kind: merge.Insert}, nil, row)
 		return nil
 	})
 }
@@ -379,7 +380,7 @@ func (s *syncer) copyTable(t *syncTable, pNow, def *schema.Table) error {
 // syncRows は、両側にある表の、親の変わった行をブランチに写す。
 func (s *syncer) syncRows(t *syncTable, pNow, cNow, baseDef *schema.Table) error {
 	d := s.d
-	kind := d.policy.Kind(t.name)
+	kind, scope := d.policy.Kind(t.name), d.scope(t.name)
 	excluded := d.policy.ExcludedColumns(t.name)
 	var cols []string
 	for _, c := range pNow.Columns {
@@ -426,7 +427,7 @@ func (s *syncer) syncRows(t *syncTable, pNow, cNow, baseDef *schema.Table) error
 		// 親の記事、ターム、term_taxonomy をブランチに入れなかった（競合でブランチの側を採った）なら、ぶら下がる行も写さない。
 		if op.Kind == merge.None && pRow != nil && cRow == nil {
 			if ids, ok := s.notCopied[kind]; ok {
-				ids[fmt.Sprint(toMergeRow(pNow, pRow)[strings.ToLower(pNow.Columns[pNow.PKOrdinals[0]].Name)])] = true
+				ids[scopedID(scope, toMergeRow(pNow, pRow)[strings.ToLower(pNow.Columns[pNow.PKOrdinals[0]].Name)])] = true
 			}
 		}
 		var before, after sql.Row
@@ -456,7 +457,7 @@ func (s *syncer) syncRows(t *syncTable, pNow, cNow, baseDef *schema.Table) error
 		}
 		s.m.applied++
 		s.m.wrote[cNow.Name] = true
-		s.m.track(kind, cNow, op, before, after)
+		s.m.track(kind, scope, cNow, op, before, after)
 		return nil
 	}
 	if idCols := d.policy.IdentityColumns(t.name); idCols != nil {
@@ -520,7 +521,7 @@ func (s *syncer) syncRows(t *syncTable, pNow, cNow, baseDef *schema.Table) error
 		if cur == nil {
 			cur = mbP
 		}
-		if s.dependsOnNotCopied(kind, cur) {
+		if s.dependsOnNotCopied(kind, scope, cur) {
 			t.skip++
 			continue
 		}
@@ -532,7 +533,7 @@ func (s *syncer) syncRows(t *syncTable, pNow, cNow, baseDef *schema.Table) error
 					}
 				}
 				if other, ok := added[k]; ok {
-					s.notCopied[kind][fmt.Sprint(cur[strings.ToLower(pNow.Columns[pNow.PKOrdinals[0]].Name)])] = true
+					s.notCopied[kind][scopedID(scope, cur[strings.ToLower(pNow.Columns[pNow.PKOrdinals[0]].Name)])] = true
 					t.skip++
 					t.warnings = append(t.warnings, fmt.Sprintf("%s: %s was also added on the branch as %s; not synced", id, k, other))
 					continue
@@ -546,10 +547,11 @@ func (s *syncer) syncRows(t *syncTable, pNow, cNow, baseDef *schema.Table) error
 	return nil
 }
 
-// dependsOnNotCopied は、親の行 cur が、写さなかった記事などにぶら下がる（ので写さない）かどうか。
-func (s *syncer) dependsOnNotCopied(kind merge.Kind, cur merge.Row) bool {
+// dependsOnNotCopied reports whether the parent's row cur belongs to a post or other row of the same site scope that was
+// not copied (so it is not copied either).
+func (s *syncer) dependsOnNotCopied(kind merge.Kind, scope string, cur merge.Row) bool {
 	for _, dep := range dependsOn[kind] {
-		if s.notCopied[dep.kind][fmt.Sprint(cur[dep.col])] {
+		if s.notCopied[dep.kind][scopedID(scope, cur[dep.col])] {
 			return true
 		}
 	}

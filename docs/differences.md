@@ -694,6 +694,10 @@ This section collects, by topic, the differences between HeimDB and real MySQL 8
 
 ## Other
 
+- **Rows of `wp_sitemeta` read by `meta_key IN (...) AND site_id = 1` come in a different order** (stage 133. WordPress: yes, multisite only)
+  - MySQL: `meta_id` order (`EXPLAIN`: `ref` on the `site_id` index). HeimDB: `meta_key` order (lookups on the `meta_key` index)
+  - Repro: `SELECT meta_key, meta_value FROM wp_sitemeta WHERE meta_key IN ('site_name','siteurl','site_admins') AND site_id = 1`
+  - Note: the statement has no `ORDER BY`. WordPress (`wp_load_core_site_options`) stores the rows in its cache by key, so the order does not change any result. The only difference in the 1,627 statements of a network install, subsite creation and deletion replayed with `cmd/replay`
 - **If a row error happens after the first 128 rows have been sent, the connection is closed** (stage 124. WordPress: no (inferred))
   - MySQL: returns an error packet after the rows sent, and the connection stays usable. HeimDB: vitess logs "Error in the middle of a stream" and closes the connection (go-sql-driver gives `invalid connection`). An error before the first batch is sent returns the error and keeps the connection
   - Repro: `SELECT i, JSON_EXTRACT(v, '$.a') FROM r ORDER BY i` on a table whose value in row 500 is not JSON

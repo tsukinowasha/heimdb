@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"filippo.io/age"
 )
@@ -127,7 +128,13 @@ func TestEncryptedBackup(t *testing.T) {
 	}
 	recipient, _ := os.ReadFile(verifyPub)
 	pub := strings.TrimSpace(strings.Split(string(recipient), "\n")[1])
-	if !strings.Contains(srv.log.String(), "encrypted with key verify to "+pub) {
+	// The server's output reaches srv.log through a pipe read by another goroutine, so the line may come a little after
+	// the statement returns (it failed once in CI).
+	want := "encrypted with key verify to " + pub
+	for deadline := time.Now().Add(5 * time.Second); !strings.Contains(srv.log.String(), want) && time.Now().Before(deadline); {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !strings.Contains(srv.log.String(), want) {
 		t.Errorf("the log does not show the recipient:\n%s", srv.log)
 	}
 	// 名前の重なり、知らない鍵の名前はエラー（接続は切れない）

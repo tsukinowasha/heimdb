@@ -434,8 +434,9 @@ func TestRefusalUnwrapped(t *testing.T) {
 	}
 }
 
-// マルチサイト（ネットワークの表 wp_blogs がある）のサブサイトの表（wp_2_options と wp_2_posts）は 2 つ目の接頭辞の
-// 組と数えず、ふつうの表としてマージする。
+// On a multisite network (the network table wp_blogs exists), a subsite's tables (wp_2_options and wp_2_posts) are not
+// counted as a second prefix; they are merged with the main site's rules in their own scope (stage 133,
+// stage133_test.go).
 func TestMergeMultisitePrefix(t *testing.T) {
 	mainDB, staging, stop := mergeFixture(t)
 	defer stop()

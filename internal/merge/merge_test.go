@@ -132,3 +132,57 @@ func TestResolveLatest(t *testing.T) {
 		}
 	}
 }
+
+// A subsite's blog tables follow the main site's rules when the network exists, each subsite as its own scope (stage 133).
+func TestPolicyMultisiteScope(t *testing.T) {
+	net := Policy{Prefix: "wp_", Network: true}
+	for _, c := range []struct {
+		p           Policy
+		table       string
+		scope, name string
+		kind        Kind
+	}{
+		{net, "wp_posts", "wp_", "posts", KindPosts},
+		{net, "wp_2_posts", "wp_2_", "posts", KindPosts},
+		{net, "WP_2_PostMeta", "wp_2_", "postmeta", KindPostmeta},
+		{net, "wp_10000000000_options", "wp_10000000000_", "options", KindOptions},
+		{net, "wp_2_comments", "wp_2_", "comments", KindParentOnly},
+		{net, "wp_2_commentmeta", "wp_2_", "commentmeta", KindParentOnly},
+		{net, "wp_2_term_taxonomy", "wp_2_", "term_taxonomy", KindTermTaxonomy},
+		{net, "wp_2_term_relationships", "wp_2_", "term_relationships", KindTermRelationships},
+		{net, "wp_2_links", "wp_2_", "links", KindDefault},
+		// Users are global to the network; wp_2_users is an ordinary table.
+		{net, "wp_2_users", "wp_", "2_users", KindDefault},
+		{net, "wp_2_usermeta", "wp_", "2_usermeta", KindDefault},
+		{net, "wp_users", "wp_", "users", KindParentOnly},
+		{net, "wp_2_foo", "wp_", "2_foo", KindDefault},
+		{net, "wp_2x_posts", "wp_", "2x_posts", KindDefault},
+		{net, "wp__posts", "wp_", "_posts", KindDefault},
+		{net, "wp_blogs", "wp_", "blogs", KindDefault},
+		{net, "other_posts", "", "other_posts", KindDefault},
+		// Without the network, wp_2_ tables are ordinary tables (as before stage 133).
+		{Policy{Prefix: "wp_"}, "wp_2_posts", "wp_", "2_posts", KindDefault},
+		{Policy{Prefix: "wp_"}, "wp_2_options", "wp_", "2_options", KindDefault},
+		{Policy{Prefix: "wptests_", Network: true}, "wptests_3_options", "wptests_3_", "options", KindOptions},
+		{Policy{Prefix: "wptests_", Network: true}, "wp_3_options", "", "wp_3_options", KindDefault},
+		{Policy{Prefix: ""}, "posts", "", "posts", KindPosts},
+		{Policy{Prefix: "", Network: true}, "2_options", "2_", "options", KindOptions},
+	} {
+		scope, name := c.p.Scope(c.table)
+		if scope != c.scope || name != c.name || c.p.Kind(c.table) != c.kind {
+			t.Errorf("%+v %s: scope %q, name %q, kind %d", c.p, c.table, scope, name, c.p.Kind(c.table))
+		}
+	}
+	if got := net.IdentityColumns("wp_2_options"); !slices.Equal(got, []string{"option_name"}) {
+		t.Errorf("identity of wp_2_options = %v", got)
+	}
+	if got := net.ExcludedColumns("wp_2_posts"); !slices.Equal(got, []string{"comment_count"}) {
+		t.Errorf("excluded columns of wp_2_posts = %v", got)
+	}
+	if got := net.ExcludedColumns("wp_2_term_taxonomy"); !slices.Equal(got, []string{"count"}) {
+		t.Errorf("excluded columns of wp_2_term_taxonomy = %v", got)
+	}
+	if got := net.NaturalKey("wp_2_terms", Row{"slug": "news"}); got != "slug=news" {
+		t.Errorf("natural key of wp_2_terms = %q", got)
+	}
+}
