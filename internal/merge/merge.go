@@ -185,15 +185,44 @@ const (
 	KindParentOnly
 )
 
-// Policy は、WordPress のテーブルのマージ方針。Prefix はテーブルの接頭辞（既定は wp_）。
+// Policy is the merge policy for WordPress tables. Prefix is the table prefix (wp_ by default).
 type Policy struct {
 	Prefix string
+	// Network is set when the parent has the multisite network table <Prefix>blogs. A subsite's blog tables
+	// (<Prefix><digits>_posts and the others in blogTables) then follow the main site's rules, each subsite as its own
+	// scope (stage 133). Without it, such tables are ordinary tables.
+	Network bool
 }
 
-// Kind はテーブル名の種類を返す。
-func (p Policy) Kind(table string) Kind {
-	name, ok := strings.CutPrefix(strings.ToLower(table), strings.ToLower(p.Prefix))
+// blogTables are the names (after the site's prefix) of the tables every site of a multisite network has. Users are
+// global to the network, so wp_2_users is not one.
+var blogTables = map[string]bool{
+	"posts": true, "postmeta": true, "options": true, "comments": true, "commentmeta": true, "terms": true,
+	"term_taxonomy": true, "term_relationships": true, "termmeta": true, "links": true,
+}
+
+// Scope returns the site a table belongs to and its name within that site, both lowercase. For a subsite's blog table
+// on a network (wp_2_posts) the scope is the subsite's prefix (wp_2_); for another table with the main prefix it is the
+// main prefix (wp_); for a table without the prefix it is empty (as is the main prefix if it is empty). Tables of one scope pair with each other (posts with
+// their meta, comments and terms); tables of different scopes never do.
+func (p Policy) Scope(table string) (scope, name string) {
+	lower, prefix := strings.ToLower(table), strings.ToLower(p.Prefix)
+	rest, ok := strings.CutPrefix(lower, prefix)
 	if !ok {
+		return "", lower
+	}
+	if p.Network {
+		if digits, name, ok := strings.Cut(rest, "_"); ok && digits != "" && strings.Trim(digits, "0123456789") == "" && blogTables[name] {
+			return prefix + digits + "_", name
+		}
+	}
+	return prefix, rest
+}
+
+// Kind returns the kind of a table.
+func (p Policy) Kind(table string) Kind {
+	scope, name := p.Scope(table)
+	if scope == "" && p.Prefix != "" { // without the prefix (an empty prefix gives every table the empty scope)
 		return KindDefault
 	}
 	switch name {
