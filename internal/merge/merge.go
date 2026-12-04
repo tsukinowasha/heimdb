@@ -181,8 +181,14 @@ const (
 	KindTerms
 	KindTermmeta
 	KindTermRelationships
-	// KindParentOnly は、ブランチ側の変更を反映しないテーブル（コメントとユーザー）。
+	// KindParentOnly is a table whose branch changes are not merged (comments, users, and on a network wp_site,
+	// wp_signups and wp_registration_log).
 	KindParentOnly
+	// KindBlogs, KindSitemeta and KindBlogmeta are the multisite network tables <prefix>blogs, <prefix>sitemeta and
+	// <prefix>blogmeta (stage 134).
+	KindBlogs
+	KindSitemeta
+	KindBlogmeta
 )
 
 // Policy is the merge policy for WordPress tables. Prefix is the table prefix (wp_ by default).
@@ -225,6 +231,18 @@ func (p Policy) Kind(table string) Kind {
 	if scope == "" && p.Prefix != "" { // without the prefix (an empty prefix gives every table the empty scope)
 		return KindDefault
 	}
+	if p.Network && scope == strings.ToLower(p.Prefix) {
+		switch name {
+		case "blogs":
+			return KindBlogs
+		case "sitemeta":
+			return KindSitemeta
+		case "blogmeta":
+			return KindBlogmeta
+		case "site", "signups", "registration_log":
+			return KindParentOnly
+		}
+	}
 	switch name {
 	case "options":
 		return KindOptions
@@ -246,13 +264,27 @@ func (p Policy) Kind(table string) Kind {
 	return KindDefault
 }
 
-// IdentityColumns は、行を対応づける列を返す。nil なら主キー。wp_options は option_name（両側で add_option した
-// 同名のオプションは option_id が違うため）。
+// IdentityColumns returns the columns that match rows, or nil for the primary key. wp_options rows are matched by
+// option_name and wp_sitemeta rows by site_id and meta_key (an option added on both sides has a different ID on each).
 func (p Policy) IdentityColumns(table string) []string {
-	if p.Kind(table) == KindOptions {
+	switch p.Kind(table) {
+	case KindOptions:
 		return []string{"option_name"}
+	case KindSitemeta:
+		return []string{"site_id", "meta_key"}
 	}
 	return nil
+}
+
+// SkipIdentified reports whether a row of a table matched by IdentityColumns is not merged or synced, and why.
+func (p Policy) SkipIdentified(table string, r Row) (bool, string) {
+	switch p.Kind(table) {
+	case KindOptions:
+		return p.SkipOption(fmt.Sprint(r["option_name"]))
+	case KindSitemeta:
+		return p.SkipNetworkOption(fmt.Sprint(r["meta_key"]))
+	}
+	return false, ""
 }
 
 // NaturalKey は、両側で別々に追加すると重複になる行の自然なキーを返す。空ならキーを持たない。
@@ -272,9 +304,15 @@ func (p Policy) NaturalKey(table string, r Row) string {
 	return ""
 }
 
-// ExcludedColumns は、比べない列を返す。件数の列は両側の変更で必ず食い違うので、マージの後に親の側で数え直す。
+// ExcludedColumns returns the columns that are not compared, and not written when a row both sides have is merged or
+// synced. Counts always differ after changes on both sides, so they are recounted on the parent after a merge. A
+// site's domain and its public flag (which WordPress keeps in step with the skipped blog_public option) differ between
+// production and a staging branch, so each side keeps its own; last_updated changes on both sides whenever a post is
+// published and only orders lists of sites (stage 134).
 func (p Policy) ExcludedColumns(table string) []string {
 	switch p.Kind(table) {
+	case KindBlogs:
+		return []string{"domain", "public", "last_updated"}
 	case KindPosts:
 		return []string{"comment_count"}
 	case KindTermTaxonomy:
@@ -360,6 +398,45 @@ func (p Policy) SkipOption(name string) (bool, string) {
 		return true, "environment-specific option"
 	}
 	return false, ""
+}
+
+// skippedNetworkOptions are the network options (wp_sitemeta) not merged besides those SkipOption skips: counts and
+// versions WordPress keeps by itself, and values that describe the install rather than the content.
+var skippedNetworkOptions = map[string]bool{
+	"wpmu_upgrade_site": true, "blog_count": true, "user_count": true, "subdomain_install": true,
+	"ms_files_rewriting": true, "main_site": true, "can_compress_scripts": true, "auto_core_update_failed": true,
+}
+
+// SkipNetworkOption reports whether the network option name (wp_sitemeta meta_key) is not merged or synced, and why.
+func (p Policy) SkipNetworkOption(name string) (bool, string) {
+	if skippedNetworkOptions[name] {
+		return true, "environment-specific option"
+	}
+	return p.SkipOption(name)
+}
+
+// SkipBlogmeta reports whether the site meta key (wp_blogmeta meta_key) is not merged or synced: the database version of
+// the site, as for db_version in options.
+func (p Policy) SkipBlogmeta(key string) bool {
+	return key == "db_version" || key == "db_last_updated"
+}
+
+// BlogID returns the site ID in the name of a table of a multisite subsite (<prefix><digits>_...), and whether the
+// table is one of the site's blog tables (wp_2_posts) rather than another table with the same prefix (a plugin's
+// wp_2_foo, or a main-site table such as wp_2023_log). It returns "" without a network.
+func (p Policy) BlogID(table string) (id string, blogTable bool) {
+	if !p.Network {
+		return "", false
+	}
+	rest, ok := strings.CutPrefix(strings.ToLower(table), strings.ToLower(p.Prefix))
+	if !ok {
+		return "", false
+	}
+	digits, name, ok := strings.Cut(rest, "_")
+	if !ok || digits == "" || strings.Trim(digits, "0123456789") != "" {
+		return "", false
+	}
+	return digits, blogTables[name]
 }
 
 // SkipPostmeta は、記事のメタ meta_key をマージしないかどうかを返す（編集中のロックは、ページを開いただけで変わる）。

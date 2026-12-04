@@ -158,7 +158,15 @@ func TestPolicyMultisiteScope(t *testing.T) {
 		{net, "wp_2_foo", "wp_", "2_foo", KindDefault},
 		{net, "wp_2x_posts", "wp_", "2x_posts", KindDefault},
 		{net, "wp__posts", "wp_", "_posts", KindDefault},
-		{net, "wp_blogs", "wp_", "blogs", KindDefault},
+		{net, "wp_blogs", "wp_", "blogs", KindBlogs},
+		{net, "wp_sitemeta", "wp_", "sitemeta", KindSitemeta},
+		{net, "wp_blogmeta", "wp_", "blogmeta", KindBlogmeta},
+		{net, "wp_site", "wp_", "site", KindParentOnly},
+		{net, "wp_signups", "wp_", "signups", KindParentOnly},
+		{net, "wp_registration_log", "wp_", "registration_log", KindParentOnly},
+		{net, "wp_2_blogs", "wp_", "2_blogs", KindDefault},
+		{Policy{Prefix: "wp_"}, "wp_blogs", "wp_", "blogs", KindDefault},
+		{Policy{Prefix: "wp_"}, "wp_site", "wp_", "site", KindDefault},
 		{net, "other_posts", "", "other_posts", KindDefault},
 		// Without the network, wp_2_ tables are ordinary tables (as before stage 133).
 		{Policy{Prefix: "wp_"}, "wp_2_posts", "wp_", "2_posts", KindDefault},
@@ -184,5 +192,52 @@ func TestPolicyMultisiteScope(t *testing.T) {
 	}
 	if got := net.NaturalKey("wp_2_terms", Row{"slug": "news"}); got != "slug=news" {
 		t.Errorf("natural key of wp_2_terms = %q", got)
+	}
+}
+
+// Stage 134: the network tables' identity, kept columns and skips, and the site ID in subsite table names.
+func TestPolicyNetworkTables(t *testing.T) {
+	net := Policy{Prefix: "wp_", Network: true}
+	if got := net.IdentityColumns("wp_sitemeta"); !slices.Equal(got, []string{"site_id", "meta_key"}) {
+		t.Errorf("identity of wp_sitemeta = %v", got)
+	}
+	if got := net.ExcludedColumns("wp_blogs"); !slices.Equal(got, []string{"domain", "public", "last_updated"}) {
+		t.Errorf("excluded columns of wp_blogs = %v", got)
+	}
+	if got := (Policy{Prefix: "wp_"}).ExcludedColumns("wp_blogs"); got != nil {
+		t.Errorf("excluded columns of wp_blogs without a network = %v", got)
+	}
+	for key, want := range map[string]bool{
+		"siteurl": true, "blog_count": true, "user_count": true, "main_site": true, "wpmu_upgrade_site": true,
+		"_site_transient_update_core": true, "auto_core_update_notified": true, "can_compress_scripts": true,
+		"site_admins": false, "admin_email": false, "active_sitewide_plugins": false, "site_name": false,
+	} {
+		if got, _ := net.SkipIdentified("wp_sitemeta", Row{"meta_key": key}); got != want {
+			t.Errorf("skip network option %s = %v", key, got)
+		}
+	}
+	if got, _ := net.SkipIdentified("wp_options", Row{"option_name": "siteurl"}); !got {
+		t.Error("siteurl in wp_options is not skipped")
+	}
+	if !net.SkipBlogmeta("db_version") || net.SkipBlogmeta("other") {
+		t.Error("SkipBlogmeta")
+	}
+	for _, c := range []struct {
+		p         Policy
+		table, id string
+		blog      bool
+	}{
+		{net, "wp_2_posts", "2", true},
+		{net, "wp_10000000000_options", "10000000000", true},
+		{net, "wp_2_wc_orders", "2", false},
+		{net, "wp_2023_log", "2023", false},
+		{net, "wp_posts", "", false},
+		{net, "wp_2x_posts", "", false},
+		{net, "other_2_posts", "", false},
+		{Policy{Prefix: "wp_"}, "wp_2_posts", "", false},
+	} {
+		if id, blog := c.p.BlogID(c.table); id != c.id || blog != c.blog {
+			t.Errorf("BlogID(%s) = %q, %v", c.table, id, blog)
+		}
 	}
 }
