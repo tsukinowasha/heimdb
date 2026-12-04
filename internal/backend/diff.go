@@ -320,10 +320,11 @@ type differ struct {
 	parentLogins map[string]bool
 }
 
-// siteIDs are the site IDs (blog_id of <prefix>blogs) on the parent now, and those the branch added or deleted since
-// its base (stage 134).
+// siteIDs are the site IDs (blog_id of <prefix>blogs) on the parent and the branch now, and those the branch added or
+// deleted since its base (stage 134). added and deleted only choose the reason given: after a merge the base already
+// has a site the branch created, so the rules themselves use parent and branch.
 type siteIDs struct {
-	parent, added, deleted map[string]bool
+	parent, branch, added, deleted map[string]bool
 }
 
 // Reasons for not merging a subsite's rows and tables (stage 134).
@@ -353,7 +354,7 @@ func (d *differ) readSites() (*siteIDs, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &siteIDs{parent: parent, added: map[string]bool{}, deleted: map[string]bool{}}
+	s := &siteIDs{parent: parent, branch: now, added: map[string]bool{}, deleted: map[string]bool{}}
 	for id := range now {
 		if !base[id] {
 			s.added[id] = true
@@ -382,26 +383,29 @@ func (d *differ) siteIDsAt(branch, ts uint64) (map[string]bool, error) {
 	return out, err
 }
 
-// siteSkip returns why a table new to the parent is not created there, or "": a subsite's blog table when the parent
-// does not have the site (created on the branch, or deleted on the parent and left on the branch by a sync), or another
-// table with the prefix of a site created on the branch (a plugin's wp_N_foo; a main-site table such as wp_2023_log is
-// not affected).
+// siteSkip returns why a branch table that the parent does not have is not merged, or "": it has the prefix of a
+// subsite the parent does not have (created on the branch, or deleted on the parent and left on the branch by a sync).
+// Besides the site's blog tables, that covers a plugin's wp_N_foo when the branch has the site in <prefix>blogs or
+// its wp_N_options table; a main-site table such as wp_2023_log is not affected.
 func (d *differ) siteSkip(table string) (string, error) {
 	id, blogTable := d.policy.BlogID(table)
 	if id == "" {
 		return "", nil
 	}
 	sites, err := d.readSites()
-	if err != nil {
+	if err != nil || sites.parent[id] {
 		return "", err
 	}
-	switch {
-	case sites.added[id] && !sites.parent[id]:
-		return reasonSiteAdded, nil
-	case blogTable && !sites.parent[id]:
-		return reasonSiteNotOnParent, nil
+	if !blogTable && !sites.branch[id] {
+		_, ok, err := d.st.GetTable(d.branch.ID, d.policy.Prefix+id+"_options", d.snap)
+		if err != nil || !ok {
+			return "", err
+		}
 	}
-	return "", nil
+	if sites.added[id] || sites.branch[id] {
+		return reasonSiteAdded, nil
+	}
+	return reasonSiteNotOnParent, nil
 }
 
 func (p *Provider) newDiffer(branchName string) (*differ, error) {
@@ -662,17 +666,19 @@ func (d *differ) diffTable(name string) (*tableDiff, error) {
 		return t, nil
 	case nowB == nil:
 		return t, nil // 親だけで作ったテーブル
-	case nowP == nil && baseB != nil:
-		t.Status, t.Detail = statusDroppedOnParent, "the branch's changes to this table are not merged"
-		return t, nil
 	case nowP == nil:
-		// A table new to the parent: not created if it belongs to a subsite the parent does not have (stage 134).
+		// A table of a subsite the parent does not have is not merged, whether it is new or was dropped on the parent
+		// (stage 134; without a network siteSkip gives "").
 		reason, err := d.siteSkip(t.Name)
 		if err != nil {
 			return nil, err
 		}
-		if reason != "" {
+		switch {
+		case reason != "":
 			t.Status, t.Detail = statusSiteNotMerged, reason
+			return t, nil
+		case baseB != nil:
+			t.Status, t.Detail = statusDroppedOnParent, "the branch's changes to this table are not merged"
 			return t, nil
 		}
 		t.Status = statusNewTable
@@ -1503,16 +1509,16 @@ func (d *differ) diffByColumn(t *tableDiff, idCols []string, cols []string, base
 		if dups[k] && dec.Action != merge.NoOp {
 			skipped("more than one row has this key on one side; not merged")
 		}
-		if dec.Action != merge.NoOp && d.policy.Kind(t.Name) == merge.KindSitemeta {
-			if err := d.warnSiteAdmins(t, k, dec, cur); err != nil {
-				return err
-			}
-		}
 		if dec.Action != merge.NoOp {
 			r := rowDiff{ID: k, Decision: dec, BranchRow: raw[1][k], ParentRow: raw[3][k]}
 			r.Hash = decisionHash(dec, cmp, m[1], m[3])
 			r.conflictValues = conflictValues(d.conversionContext(), dec, cmp, m, vt)
 			d.resolve(t, &r)
+			if d.policy.Kind(t.Name) == merge.KindSitemeta && r.Resolution != "parent" {
+				if err := d.warnSiteAdmins(t, k, dec, cur); err != nil {
+					return err
+				}
+			}
 			t.Rows = append(t.Rows, r)
 		}
 	}

@@ -553,6 +553,16 @@ func (s *syncer) syncRows(t *syncTable, pNow, cNow, baseDef *schema.Table) error
 			t.skip++
 			continue
 		}
+		if kind == merge.KindBlogs || kind == merge.KindBlogmeta {
+			deleted, err := s.siteDeleted(fmt.Sprint(cur["blog_id"]))
+			if err != nil {
+				return err
+			}
+			if deleted {
+				t.skip++
+				continue
+			}
+		}
 		if dec.Action == merge.Apply && dec.Kind == merge.Insert && (kind == merge.KindPosts || kind == merge.KindTerms) {
 			if k := d.policy.NaturalKey(t.name, cur); k != "" {
 				if added == nil {
@@ -578,23 +588,34 @@ func (s *syncer) syncRows(t *syncTable, pNow, cNow, baseDef *schema.Table) error
 	return nil
 }
 
-// siteChange reports whether the table name has the prefix of a subsite the branch deleted (the parent had it at the
-// start of the window, the branch's <prefix>blogs no longer has it) or created (the branch has it, the parent does not).
+// siteChange reports whether the table name has the prefix of a subsite the branch deleted or created (siteDeleted,
+// siteAdded).
 func (s *syncer) siteChange(name string) (deleted, added bool, err error) {
 	id, _ := s.d.policy.BlogID(name)
 	if id == "" {
 		return false, false, nil
 	}
+	if deleted, err = s.siteDeleted(id); err != nil {
+		return false, false, err
+	}
+	branch, parent, parentBefore := s.sites[0], s.sites[1], s.sites[2]
+	return deleted, branch[id] && !parent[id] && !parentBefore[id], nil
+}
+
+// siteDeleted reports whether the branch deleted the subsite id: the parent had it at the start of the window and the
+// branch's <prefix>blogs no longer has it. Its rows in <prefix>blogs and <prefix>blogmeta and its tables are not
+// synced, so a sync after a merge (whose base no longer has the site) does not bring part of it back.
+func (s *syncer) siteDeleted(id string) (bool, error) {
 	if s.sites == nil {
 		s.sites = make([]map[string]bool, 3)
 		for i, side := range []readPoint{{s.d.branch.ID, s.d.snap}, {s.d.parent.ID, s.d.snap}, {s.d.parent.ID, s.window}} {
+			var err error
 			if s.sites[i], err = s.d.siteIDsAt(side.branch, side.ts); err != nil {
-				return false, false, err
+				return false, err
 			}
 		}
 	}
-	branch, parent, parentBefore := s.sites[0], s.sites[1], s.sites[2]
-	return !branch[id] && parentBefore[id], branch[id] && !parent[id], nil
+	return !s.sites[0][id] && s.sites[2][id], nil
 }
 
 // dependsOnNotCopied reports whether the parent's row cur belongs to a post or other row of the same site scope that was

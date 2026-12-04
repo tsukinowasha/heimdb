@@ -174,7 +174,7 @@ func TestSubsiteCreatedOnBranch(t *testing.T) {
 			t.Errorf("parent: %s: %q, want %q", q, got, want)
 		}
 	}
-	// The next merge reports it again; a sync keeps it on the branch.
+	// A sync keeps it on the branch.
 	mustExec(t, mainDB, "CALL heimdb_branch_sync('staging')")
 	if got := one(t, staging, "SELECT COUNT(*) FROM "+prefix+"options"); got != "5" {
 		t.Errorf("branch's new subsite after a sync: %s options", got)
@@ -273,5 +273,78 @@ func TestSubsiteSyncAfterMerge(t *testing.T) {
 	}
 	if got := one(t, staging, "SELECT COUNT(*) FROM "+prefix+"options"); got != "5" {
 		t.Errorf("the branch's new subsite: %s options", got)
+	}
+}
+
+// A subsite created on the branch stays out of later merges too: a plugin table created on it after the first merge is
+// not created on the parent, and its tables are listed as not merged rather than dropped on the parent.
+func TestSubsiteCreatedOnBranchTwoMerges(t *testing.T) {
+	mainDB, staging, _, stop := multisiteFixture(t)
+	defer stop()
+	mustExec(t, staging, "INSERT INTO wp_blogs (site_id, domain, path) VALUES (1, 'staging.example', '/new/')")
+	prefix := "wp_" + one(t, staging, "SELECT MAX(blog_id) FROM wp_blogs") + "_"
+	createSubsite(t, staging, prefix)
+	mustExec(t, mainDB, "CALL heimdb_branch_merge('staging')")
+	mustExec(t, staging, "CREATE TABLE "+prefix+"bar (id int PRIMARY KEY)")
+	reason := "subsite created on the branch: create subsites on production, then sync"
+	got := diffRows(t, mainDB, "CALL heimdb_branch_merge('staging')")
+	for _, want := range []string{prefix + "bar|subsite not merged|0|0|0|0|0|0|0|" + reason, prefix + "options|subsite not merged|0|0|0|0|0|0|0|" + reason} {
+		if len(rowsWith(got, want)) != 1 {
+			t.Errorf("no %s in\n%s", want, strings.Join(got, "\n"))
+		}
+	}
+	if got := oneOrEmpty(t, mainDB, "SHOW TABLES LIKE '"+strings.ReplaceAll(prefix, "_", "\\_")+"%'"); got != "" {
+		t.Errorf("the parent has %s", got)
+	}
+}
+
+// A subsite deleted on production: after a sync, neither its blog tables nor a plugin's table with its prefix are
+// created on production again by a merge, and the sync lists the tables it leaves on the branch.
+func TestSubsiteDeletedOnParentPluginTable(t *testing.T) {
+	mainDB, staging, _, stop := multisiteFixture(t)
+	defer stop()
+	mustExec(t, mainDB, "CREATE TABLE wp_2_foo (id int PRIMARY KEY)")
+	mustExec(t, mainDB, "INSERT INTO wp_2_foo VALUES (1)")
+	mustExec(t, mainDB, "CALL heimdb_branch_sync('staging')")
+	mustExec(t, mainDB, "DELETE FROM wp_blogs WHERE blog_id = 2")
+	for _, name := range append(subsiteTables, "foo") {
+		mustExec(t, mainDB, "DROP TABLE wp_2_"+name)
+	}
+	got := diffRows(t, mainDB, "CALL heimdb_branch_sync('staging')")
+	if len(rowsWith(got, "wp_2_foo|dropped on parent (not synced)|")) != 1 || len(rowsWith(got, "wp_2_options|dropped on parent (not synced)|")) != 1 {
+		t.Errorf("sync:\n%s", strings.Join(got, "\n"))
+	}
+	mustExec(t, staging, "INSERT INTO wp_2_foo VALUES (2)")
+	got = diffRows(t, mainDB, "CALL heimdb_branch_merge('staging')")
+	if len(rowsWith(got, "wp_2_foo|subsite not merged|0|0|0|0|0|0|0|subsite is not on the parent")) != 1 {
+		t.Errorf("merge:\n%s", strings.Join(got, "\n"))
+	}
+	if got := oneOrEmpty(t, mainDB, "SHOW TABLES LIKE 'wp\\_2\\_%'"); got != "" {
+		t.Errorf("the parent has %s again", got)
+	}
+}
+
+// After a merge, a sync does not bring back the wp_blogs and wp_blogmeta rows of a subsite the branch deleted, even
+// when production changed them.
+func TestSubsiteDeletedOnBranchSyncRows(t *testing.T) {
+	mainDB, staging, _, stop := multisiteFixture(t)
+	defer stop()
+	mustExec(t, staging, "DELETE FROM wp_blogs WHERE blog_id = 2")
+	for _, name := range subsiteTables {
+		mustExec(t, staging, "DROP TABLE wp_2_"+name)
+	}
+	mustExec(t, mainDB, "CALL heimdb_branch_merge('staging')")
+	mustExec(t, mainDB, "UPDATE wp_blogs SET last_updated = '2026-12-03 00:00:00', mature = 1 WHERE blog_id = 2")
+	mustExec(t, mainDB, "INSERT INTO wp_blogmeta (blog_id, meta_key, meta_value) VALUES (2, 'note', 'x')")
+	got := diffRows(t, mainDB, "CALL heimdb_branch_sync('staging')")
+	if len(rowsWith(got, "subsite created on the parent")) != 0 {
+		t.Errorf("sync:\n%s", strings.Join(got, "\n"))
+	}
+	if got := one(t, staging, "SELECT CONCAT((SELECT GROUP_CONCAT(blog_id) FROM wp_blogs), '/', (SELECT COUNT(*) FROM wp_blogmeta))"); got != "1/0" {
+		t.Errorf("branch: %s", got)
+	}
+	mustExec(t, mainDB, "CALL heimdb_branch_sync('staging')")
+	if got := one(t, staging, "SELECT GROUP_CONCAT(blog_id) FROM wp_blogs"); got != "1" {
+		t.Errorf("branch after a second sync: %s", got)
 	}
 }
