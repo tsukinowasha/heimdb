@@ -9,7 +9,7 @@
 # 記号表は残す（-s を付けない）。公開イメージのバイナリを govulncheck -mode binary で調べるとき、記号表がないと
 # 呼ばない関数の脆弱性まで出る（段階 127。DWARF は -w で落とす。記号表の分で約 5 MB 大きい）。
 
-FROM --platform=$BUILDPLATFORM golang:1.27.4 AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.5 AS build
 ARG TARGETOS TARGETARCH VERSION=dev
 WORKDIR /src
 COPY go.mod go.sum ./
