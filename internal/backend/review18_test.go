@@ -69,6 +69,14 @@ func TestReview18ShutdownRefusesWith1053AndWaitsForRunningStatements(t *testing.
 		_, err := c.Exec("SELECT SLEEP(1)")
 		cDone <- err
 	}()
+	// D: an idle connection that has not seen error 1053 yet. The driver discards a
+	// connection after an SQLSTATE 08 error (go-sql-driver/mysql 1.11), so the
+	// statement after Close must come from a connection that has not had one.
+	d := openRoot(t, addr)
+	defer d.Close()
+	if err := d.Ping(); err != nil {
+		t.Fatal(err)
+	}
 	time.Sleep(200 * time.Millisecond)
 
 	srv.Close()
@@ -100,10 +108,11 @@ func TestReview18ShutdownRefusesWith1053AndWaitsForRunningStatements(t *testing.
 	if err := st.Close(); err != nil {
 		t.Errorf("Close with an open transaction: %v", err)
 	}
-	// 閉じた後の切断（SessionEnd）と、閉じた後の文が panic しない。
-	if _, err := atx.Exec("SELECT 1"); mysqlErrNo(err) != 1053 {
+	// A statement and a disconnect (SessionEnd) after Close do not panic.
+	if _, err := d.Exec("SELECT 1"); mysqlErrNo(err) != 1053 {
 		t.Errorf("statement after close: %v, want error 1053", err)
 	}
+	_ = atx.Rollback()
 	a.Close()
 	b.Close()
 	c.Close()
