@@ -32,10 +32,11 @@ HeimDB is built only for WordPress. Views, triggers, stored procedures, full-tex
 
 ## Tags
 
-- `0.3.3`, `latest`: linux/amd64, linux/arm64. Multisite merges and syncs: each subsite follows the main site's rules, network domains are kept per side (a staging branch can run on its own domain), and subsites created or deleted on a branch are not merged. Conflicts recorded on older versions for subsite or network options come back and need resolving again. Same data format (version 8) and replication records as 0.3.2. From 0.3.0, the minor version goes up when the data format changes so that older versions cannot open upgraded data (0.3.x to 0.4.0), and other releases raise the patch version.
+- `0.3.4`, `latest`: linux/amd64, linux/arm64. Built with Go 1.27.5, which fixes GO-2026-7052 in the HTTP/2 code that replication uses. Same data format (version 8) and replication records as 0.3.3. From 0.3.0, the minor version goes up when the data format changes so that older versions cannot open upgraded data (0.3.x to 0.4.0), and other releases raise the patch version.
 
 Older tags can still be pulled. Versions that need care when upgrading (see Usage and Configuration for features):
 
+- `0.3.3`: On multisite, conflicts recorded on older versions for subsite or network options come back; resolve them again. Subsites created on a branch are no longer merged.
 - `0.3.2`: `heimdb_branch_sync` no longer copies comments and users. If a merge pattern was removed on 0.3.1 or older after a merge or a sync of a branch that still exists, recreate that branch before merging it.
 - `0.2.41`: **Data format version 8**: older versions cannot open the data after the upgrade. 0.2.41 and newer primaries refuse 0.2.40 and older replicas (they read FLOAT(M,D) as FLOAT and do not maintain the new index entries after a promotion). Upgrade the replica first. Then run `CALL heimdb_rebuild_indexes()` on the primary to give older SET and BIT indexes their entries. Columns created before keep their plain `float` and `double` types; Wordfence and MainWP Child issue one ALTER to their declared types after the upgrade, and after that ALTER `heimdb_branch_sync` to branches made before it is refused because the table definitions differ.
 - `0.2.39`: **Data format version 7**: older versions cannot open the data after the upgrade. 0.2.39 and newer primaries refuse 0.2.38 and older replicas (they do not maintain the new index entries after a promotion). Upgrade the replica first. Then run `CALL heimdb_rebuild_indexes()` on the primary to give older DECIMAL, FLOAT, DOUBLE and ENUM indexes their entries.
@@ -51,13 +52,13 @@ Older tags can still be pulled. Versions that need care when upgrading (see Usag
 - `0.1.6`: **Data format version 2**: 0.1.5 and older cannot open the data after the upgrade. Upgrade the primary first, then rebuild the replica from a new backup.
 - `0.1.0`: do not use. SQL could read and write files on the server. Fixed in 0.1.1.
 
-Pin a version (`0.3.3`), not `latest`. Before upgrading, take a backup (`CALL heimdb_backup(...)` or mysqldump). With a replica, upgrade the replica first, then the primary (also from 0.1.6 or newer to 0.2.11, 0.2.19, 0.2.20, 0.2.33, 0.2.39 and 0.2.41: their data formats are versions 3, 4, 5, 6, 7 and 8, but the records sent to replicas are unchanged). Only when the record format changes (0.1.5 or older to 0.1.6 or newer), upgrade the primary first, then the replica, or the upgraded replica cannot follow the old primary or go back. A primary and a replica check that they use the same record format version, and the replica stops instead of applying anything if they do not.
+Pin a version (`0.3.4`), not `latest`. Before upgrading, take a backup (`CALL heimdb_backup(...)` or mysqldump). With a replica, upgrade the replica first, then the primary (also from 0.1.6 or newer to 0.2.11, 0.2.19, 0.2.20, 0.2.33, 0.2.39 and 0.2.41: their data formats are versions 3, 4, 5, 6, 7 and 8, but the records sent to replicas are unchanged). Only when the record format changes (0.1.5 or older to 0.1.6 or newer), upgrade the primary first, then the replica, or the upgraded replica cannot follow the old primary or go back. A primary and a replica check that they use the same record format version, and the replica stops instead of applying anything if they do not.
 
 ## Quick start
 
 ```sh
 docker run -d --name heimdb -p 3306:3306 -v heimdb-data:/data \
-  -e HEIMDB_ROOT_PASSWORD='secret' -e HEIMDB_SITE_PASSWORD='site-secret' tsukinowa/heimdb:0.3.3
+  -e HEIMDB_ROOT_PASSWORD='secret' -e HEIMDB_SITE_PASSWORD='site-secret' tsukinowa/heimdb:0.3.4
 
 mysql -h 127.0.0.1 -P 3306 -u root -p wordpress
 ```
@@ -79,7 +80,7 @@ x-db-host: &db-host
 
 services:
   db:
-    image: tsukinowa/heimdb:${HEIMDB_VERSION:-0.3.3}
+    image: tsukinowa/heimdb:${HEIMDB_VERSION:-0.3.4}
     environment:
       HEIMDB_ROOT_PASSWORD: ${HEIMDB_ROOT_PASSWORD:?set HEIMDB_ROOT_PASSWORD}  # creates root@'%' on first start
       HEIMDB_SITE_PASSWORD: ${HEIMDB_SITE_PASSWORD:?set HEIMDB_SITE_PASSWORD}  # creates wordpress@'%' if missing
@@ -331,7 +332,7 @@ Arguments after the image name are passed to HeimDB:
 
 ```sh
 docker run -d -p 3306:3306 -v heimdb-data:/data \
-  -e HEIMDB_ROOT_PASSWORD='secret' tsukinowa/heimdb:0.3.3 \
+  -e HEIMDB_ROOT_PASSWORD='secret' tsukinowa/heimdb:0.3.4 \
   -backup-dir /data/backups -slow-query 1s
 ```
 
